@@ -24,7 +24,7 @@ use std::time::SystemTime;
 
 use crate::Result;
 use crate::alloc_image_ok;
-use crate::alloc_image_plain_typed;
+use crate::alloc_image_typed_ok;
 use crate::analyze::FormatDump;
 use crate::bits::scale_u16;
 use crate::decompressors::Decompressor;
@@ -618,9 +618,11 @@ pub(crate) fn dynamic_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result
 /// | `Uint` (u16)  | ModernJPEG (lossy or lossless) | Strips / Tiles |
 /// | `Uint` (u16)  | LossyJPEG                      | Strips / Tiles |
 /// | `Uint` (u16)  | JPEG-XL                        | Strips / Tiles |
+/// | `Uint` (u16)  | Deflate (8 / 16 bit)           | Strips / Tiles |
 /// | `Uint` (>16 bits, as f32) | None / Deflate (32 bit)  | Strips / Tiles |
 /// | `IEEEFP` (f32)| None                           | Strips / Tiles |
 /// | `IEEEFP` (f32)| Deflate                        | Strips / Tiles |
+/// | `IEEEFP` (f32)| JPEG-XL (16 bit)               | Strips / Tiles |
 ///
 /// All other combinations return an error.
 ///
@@ -634,13 +636,13 @@ pub(crate) fn dynamic_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result
 /// Returns an error if required tags are missing, the compression /
 /// storage combination is unsupported, or any decompressor fails.
 pub fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<RawImageData> {
-  plain_image_from_ifd_ext(ifd, rawsource, false)
+  plain_image_from_ifd_ext(ifd, rawsource, false, false)
 }
 
 /// Same as [`plain_image_from_ifd`], `ljpeg_dng_bug` enables the 16-bit LJPEG
-/// deviation used by DNG files with DNGVersion < 1.1.0.0.
-pub fn plain_image_from_ifd_ext(ifd: &IFD, rawsource: &RawSource, ljpeg_dng_bug: bool) -> Result<RawImageData> {
-  let dummy = false;
+/// deviation used by DNG files with DNGVersion < 1.1.0.0. With `dummy`, the
+/// pixels are not decoded and the returned data is empty.
+pub fn plain_image_from_ifd_ext(ifd: &IFD, rawsource: &RawSource, ljpeg_dng_bug: bool, dummy: bool) -> Result<RawImageData> {
   let endian = ifd.endian;
   let tiff_width = fetch_tiff_tag!(ifd, TiffCommonTag::ImageWidth).force_usize(0);
   let tiff_height = fetch_tiff_tag!(ifd, TiffCommonTag::ImageLength).force_usize(0);
@@ -672,7 +674,7 @@ pub fn plain_image_from_ifd_ext(ifd: &IFD, rawsource: &RawSource, ljpeg_dng_bug:
         // Deflate is allowed for 32-bit integer data
         (CompressionMethod::Deflate, data_mode) if bits == 32 => {
           let predictor = ifd.get_entry(TiffCommonTag::Predictor).map(|tag| tag.force_u16(0)).unwrap_or(1);
-          let dc = DeflateIntDecompressor::new(cpp, predictor, endian).map_err(RawlerError::DecoderFailed)?;
+          let dc = DeflateIntDecompressor::new(cpp, predictor, bits, endian).map_err(RawlerError::DecoderFailed)?;
           match data_mode {
             DataMode::Strips => decode_strips::<f32>(rawsource, ifd, dc, dummy)?,
             DataMode::Tiles => decode_tiles::<f32>(rawsource, ifd, dc, dummy)?,
@@ -713,6 +715,15 @@ pub fn plain_image_from_ifd_ext(ifd: &IFD, rawsource: &RawSource, ljpeg_dng_bug:
         (CompressionMethod::LossyJPEG, DataMode::Tiles) => decode_tiles::<u16>(rawsource, ifd, JpegDecompressor::new(), dummy)?,
         (CompressionMethod::JPEGXL, DataMode::Strips) => decode_strips::<u16>(rawsource, ifd, JpegXLDecompressor::new(bits), dummy)?,
         (CompressionMethod::JPEGXL, DataMode::Tiles) => decode_tiles::<u16>(rawsource, ifd, JpegXLDecompressor::new(bits), dummy)?,
+        // Deflate is allowed for 8 and 16-bit masks
+        (CompressionMethod::Deflate, data_mode) => {
+          let predictor = ifd.get_entry(TiffCommonTag::Predictor).map(|tag| tag.force_u16(0)).unwrap_or(1);
+          let dc = DeflateIntDecompressor::new(cpp, predictor, bits, endian).map_err(RawlerError::DecoderFailed)?;
+          match data_mode {
+            DataMode::Strips => decode_strips::<u16>(rawsource, ifd, dc, dummy)?,
+            DataMode::Tiles => decode_tiles::<u16>(rawsource, ifd, dc, dummy)?,
+          }
+        }
         _ => {
           return Err(RawlerError::DecoderFailed(format!(
             "Unsupported compression method: {:?}, storage: {:?}",
@@ -740,6 +751,8 @@ pub fn plain_image_from_ifd_ext(ifd: &IFD, rawsource: &RawSource, ljpeg_dng_bug:
             DataMode::Tiles => decode_tiles::<f32>(rawsource, ifd, dc, dummy)?,
           }
         }
+        (CompressionMethod::JPEGXL, DataMode::Strips) => decode_strips::<f32>(rawsource, ifd, JpegXLDecompressor::new(bits), dummy)?,
+        (CompressionMethod::JPEGXL, DataMode::Tiles) => decode_tiles::<f32>(rawsource, ifd, JpegXLDecompressor::new(bits), dummy)?,
         _ => {
           return Err(RawlerError::DecoderFailed(format!(
             "Unsupported compression method: {:?}, storage: {:?}",
@@ -807,8 +820,9 @@ where
       )));
     }
     (1, 1) => pixbuf,
-    // DNG 1.7.1 may store JPEG-XL data in 2x2 interleaved format
-    (2, 2) => deinterleave2x2(&pixbuf)?,
+    // DNG 1.7.1 may store JPEG-XL data in 2x2 interleaved format, the fast path
+    // requires fields of equal size
+    (2, 2) if cpp == 1 && width.is_multiple_of(2) && height.is_multiple_of(2) => deinterleave2x2(&pixbuf)?,
     (row_ilf, col_ilf) => {
       let mut pixbuf = pixbuf;
       if row_ilf > 1 && row_ilf < height {
@@ -905,7 +919,7 @@ where
     return Err(format_args!("DNG: trying to decode {} tiles from {} offsets", coltiles * rowtiles, tiles_src.len()).into());
   }
 
-  let mut pixbuf = alloc_image_plain_typed!(T, decode_width * cpp, decode_height, dummy);
+  let mut pixbuf = alloc_image_typed_ok!(T, decode_width * cpp, decode_height, dummy);
 
   let tiles = pixbuf
     .data
@@ -1263,7 +1277,7 @@ mod tests {
   use crate::RawImage;
   use crate::dng::DNG_VERSION_V1_4;
   use crate::dng::writer::DngWriter;
-  use crate::dng::{CropMode, DngCompression, DngPhotometricConversion};
+  use crate::dng::{CompressionParams, CropMode, DngCompression, DngPhotometricConversion};
   use crate::pixarray::PixU16;
   use crate::rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel};
   use crate::rawsource::RawSource;
@@ -1294,7 +1308,13 @@ mod tests {
     let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
     dng.load_base_tags(&rawimage)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     Ok(buf.into_inner())

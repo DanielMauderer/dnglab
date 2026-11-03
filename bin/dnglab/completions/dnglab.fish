@@ -63,6 +63,7 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l srgb -d 'Write
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l meta -d 'Write metadata to STDOUT'
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l structure -d 'Write file structure to STDOUT'
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l summary -d 'Write summary information for file to STDOUT'
+complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l camera-profiles -d 'Write camera profiles to STDOUT (plain text, JSON or YAML)'
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l json -d 'Format metadata as JSON'
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -l yaml -d 'Format metadata as YAML'
 complete -c dnglab -n "__fish_dnglab_using_subcommand analyze" -s v -d 'Print status for every file'
@@ -72,9 +73,15 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l artist -d 
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l keep-mtime -d 'Keep mtime, read from EXIF with fallback to original file mtime' -r -f -a "true\t''
 false\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l image-index -d 'Select a specific image index (or \'all\') if file is a image container' -r
-complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l crop -d 'DNG default crop' -r -f -a "best\t''
+complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l crop -d 'Crop of the image: DefaultCrop (best), ActiveArea or none' -r -f -a "best\t''
 activearea\t''
 none\t''"
+complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l format -d 'Output image format, defaults to the OUTPUT file extension or tif' -r -f -a "tif\t''
+jpeg\t''"
+complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l color-space -d 'Color space of the image' -r -f -a "srgb\t''
+adobergb\t''
+prophoto\t''"
+complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l jpeg-quality -d 'JPEG quality (1-100)' -r
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -s d -l loglevel -d 'Log level' -r -f -a "error\t''
 warn\t''
 info\t''
@@ -82,14 +89,21 @@ debug\t''
 trace\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l profile-path -d 'Directory with profile TOML files' -r -F
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l config -d 'dnglab configuration file' -r -F
+complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -l crop-transparent -d 'Crop to the largest rectangle without transparent pixels of the DNG transparency mask'
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -s f -l override -d 'Override existing files'
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -s r -l recursive -d 'Process input directory recursive'
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -s v -d 'Print status for every file'
 complete -c dnglab -n "__fish_dnglab_using_subcommand process-raw" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -s p -l profile -d 'Convert profile name' -r
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -s c -l compression -d 'Compression for raw image' -r -f -a "lossless\t''
+lossy\t''
+jxl\t''
 uncompressed\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l ljpeg92-predictor -d 'LJPEG-92 predictor' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l lossy-jpeg-quality -d 'JPEG quality for lossy compression (1-100)' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l jxl-distance -d 'JPEG XL distance (0-25), 0 is lossless' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l jxl-effort -d 'JPEG XL encoder effort (1-9)' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l jxl-decode-speed -d 'JPEG XL decoding speed for lossy compression (1-4)' -r
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l dng-preview -d 'DNG include preview image' -r -f -a "true\t''
 false\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l dng-thumbnail -d 'DNG include thumbnail image' -r -f -a "true\t''
@@ -104,7 +118,9 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l max-dng-backwa
 1.3\t''
 1.4\t''
 1.5\t''
-1.6\t''"
+1.6\t''
+1.7\t''
+1.7.1\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l embed-raw -d 'Embed the raw file into DNG' -r -f -a "true\t''
 false\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -l apply-dng-opcodes -d 'Apply DNG opcode lists to the image data instead of writing them to the DNG' -r -f -a "auto\t''
@@ -134,8 +150,14 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -s v -d 'Print st
 complete -c dnglab -n "__fish_dnglab_using_subcommand convert" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -s p -l profile -d 'Convert profile name' -r
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -s c -l compression -d 'Compression for raw image' -r -f -a "lossless\t''
+lossy\t''
+jxl\t''
 uncompressed\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l ljpeg92-predictor -d 'LJPEG-92 predictor' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l lossy-jpeg-quality -d 'JPEG quality for lossy compression (1-100)' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l jxl-distance -d 'JPEG XL distance (0-25), 0 is lossless' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l jxl-effort -d 'JPEG XL encoder effort (1-9)' -r
+complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l jxl-decode-speed -d 'JPEG XL decoding speed for lossy compression (1-4)' -r
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l dng-preview -d 'DNG include preview image' -r -f -a "true\t''
 false\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l dng-thumbnail -d 'DNG include thumbnail image' -r -f -a "true\t''
@@ -150,7 +172,9 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l max-dng-back
 1.3\t''
 1.4\t''
 1.5\t''
-1.6\t''"
+1.6\t''
+1.7\t''
+1.7.1\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l embed-raw -d 'Embed the raw file into DNG' -r -f -a "true\t''
 false\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand ftpserver" -l apply-dng-opcodes -d 'Apply DNG opcode lists to the image data instead of writing them to the DNG' -r -f -a "auto\t''
@@ -209,7 +233,9 @@ complete -c dnglab -n "__fish_dnglab_using_subcommand makedng" -l dng-backward-v
 1.3\t''
 1.4\t''
 1.5\t''
-1.6\t''"
+1.6\t''
+1.7\t''
+1.7.1\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand makedng" -l colorimetric-reference -d 'Reference for XYZ values' -r -f -a "scene\t''
 output\t''"
 complete -c dnglab -n "__fish_dnglab_using_subcommand makedng" -l unique-camera-model -d 'Unique camera model' -r

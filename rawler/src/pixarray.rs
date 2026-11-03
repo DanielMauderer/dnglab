@@ -378,6 +378,46 @@ where
   Pix2D::new_with(data, pixbuf.width, pixbuf.height)
 }
 
+/// Store rows in `factor` interleaved fields (DNG RowInterleaveFactor),
+/// the inverse of [`deinterleave_rows`].
+pub(crate) fn interleave_rows<T>(pixbuf: &Pix2D<T>, factor: usize) -> Pix2D<T>
+where
+  T: SubPixel,
+{
+  if !pixbuf.initialized || factor <= 1 {
+    return pixbuf.clone();
+  }
+  let width = pixbuf.width;
+  let mut data = Vec::with_capacity(pixbuf.data.len());
+  for field in 0..factor {
+    for row in (field..pixbuf.height).step_by(factor) {
+      data.extend_from_slice(&pixbuf.data[row * width..(row + 1) * width]);
+    }
+  }
+  Pix2D::new_with(data, width, pixbuf.height)
+}
+
+/// Store the pixels of each row in `factor` interleaved fields (DNG ColumnInterleaveFactor),
+/// the inverse of [`deinterleave_cols`]. Each pixel consists of `cpp` samples.
+pub(crate) fn interleave_cols<T>(pixbuf: &Pix2D<T>, cpp: usize, factor: usize) -> Pix2D<T>
+where
+  T: SubPixel,
+{
+  if !pixbuf.initialized || factor <= 1 || cpp == 0 {
+    return pixbuf.clone();
+  }
+  let pixels = pixbuf.width / cpp;
+  let mut data = Vec::with_capacity(pixbuf.data.len());
+  for line in pixbuf.data.chunks_exact(pixbuf.width) {
+    for field in 0..factor {
+      for col in (field..pixels).step_by(factor) {
+        data.extend_from_slice(&line[col * cpp..(col + 1) * cpp]);
+      }
+    }
+  }
+  Pix2D::new_with(data, pixbuf.width, pixbuf.height)
+}
+
 /*
 impl<T> Index<usize> for Pix2D<T> {
   type Output = T;
@@ -497,11 +537,7 @@ where
   }
 
   pub fn flatten(&self) -> Vec<T> {
-    self.data.iter().flatten().copied().collect::<Vec<T>>()
-  }
-
-  pub fn into_flatten(self) -> Vec<T> {
-    self.data.into_iter().flatten().collect::<Vec<T>>()
+    self.data.as_flattened().to_vec()
   }
 
   pub fn data_ptr(&self) -> Color2DPtr<T, N> {
@@ -630,6 +666,295 @@ where
       height: 0,
       data: Default::default(),
     }
+  }
+}
+
+impl<T, const N: usize> Color2D<T, N> {
+  /// Samples of all pixels, without copying the data
+  pub fn into_flatten(self) -> Vec<T> {
+    self.data.into_flattened()
+  }
+
+  /// Borrowed view of the pixels with N channels
+  pub fn view(&self) -> ImageView<'_, T> {
+    self.into()
+  }
+
+  /// Borrowed mutable view of the pixels with N channels
+  pub fn view_mut(&mut self) -> ImageViewMut<'_, T> {
+    self.into()
+  }
+}
+
+impl<T: SubPixel> Pix2D<T> {
+  /// Borrowed view of the pixels with one channel
+  pub fn view(&self) -> ImageView<'_, T> {
+    self.into()
+  }
+
+  /// Borrowed mutable view of the pixels with one channel
+  pub fn view_mut(&mut self) -> ImageViewMut<'_, T> {
+    self.into()
+  }
+}
+
+impl<T: SubPixel> From<Color2D<T, 1>> for Pix2D<T> {
+  fn from(pixels: Color2D<T, 1>) -> Self {
+    Self::new_with(pixels.data.into_flattened(), pixels.width, pixels.height)
+  }
+}
+
+/// Image data of `width * height` pixels with `channels` interleaved samples,
+/// borrowed from a buffer
+///
+/// The samples are available as flat slice ([`Self::as_slice`]) or as slice of
+/// pixel arrays ([`Self::as_array_slice`]), both refer to the same memory. The
+/// number of channels is checked once when the array slice is created, so
+/// loops over it are compiled for a fixed number of channels.
+pub struct ImageView<'a, T> {
+  data: &'a [T],
+  width: usize,
+  height: usize,
+  channels: usize,
+}
+
+impl<'a, T> ImageView<'a, T> {
+  /// View of `data`, which holds `width * height` pixels of `channels` samples
+  ///
+  /// # Panics
+  /// Panics if the length of `data` doesn't match the dimensions.
+  pub fn new(data: &'a [T], width: usize, height: usize, channels: usize) -> Self {
+    assert_eq!(
+      data.len(),
+      width * height * channels,
+      "Image data doesn't match {}x{} pixels with {} channels",
+      width,
+      height,
+      channels
+    );
+    Self { data, width, height, channels }
+  }
+
+  /// View of `width * height` pixels with N channels
+  pub fn from_array_slice<const N: usize>(data: &'a [[T; N]], width: usize, height: usize) -> Self {
+    Self::new(data.as_flattened(), width, height, N)
+  }
+
+  /// Pixels as arrays of N samples, `None` if the image has not N channels
+  pub fn as_array_slice<const N: usize>(&self) -> Option<&'a [[T; N]]> {
+    (N == self.channels).then(|| self.data.as_chunks::<N>().0)
+  }
+
+  /// All samples
+  pub fn as_slice(&self) -> &'a [T] {
+    self.data
+  }
+
+  pub fn width(&self) -> usize {
+    self.width
+  }
+
+  pub fn height(&self) -> usize {
+    self.height
+  }
+
+  pub fn channels(&self) -> usize {
+    self.channels
+  }
+
+  pub fn dim(&self) -> Dim2 {
+    Dim2::new(self.width, self.height)
+  }
+
+  pub fn rect(&self) -> Rect {
+    Rect::new(Point::default(), self.dim())
+  }
+
+  /// Rows of `width * channels` samples
+  pub fn rows(&self) -> std::slice::ChunksExact<'a, T> {
+    self.data.chunks_exact((self.width * self.channels).max(1))
+  }
+
+  /// Copy of the samples of the pixels in `area`
+  ///
+  /// # Panics
+  /// Panics if `area` is not inside of the image.
+  pub fn copy_area(&self, area: Rect) -> Vec<T>
+  where
+    T: Copy,
+  {
+    assert!(
+      area.p.x + area.d.w <= self.width && area.p.y + area.d.h <= self.height,
+      "{:?} is outside of {:?}",
+      area,
+      self
+    );
+    let (start, end) = (area.p.x * self.channels, (area.p.x + area.d.w) * self.channels);
+    self.rows().skip(area.p.y).take(area.d.h).flat_map(|row| &row[start..end]).copied().collect()
+  }
+}
+
+impl<T> Clone for ImageView<'_, T> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<T> Copy for ImageView<'_, T> {}
+
+impl<T> std::fmt::Debug for ImageView<'_, T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "ImageView({}x{}, {} channels)", self.width, self.height, self.channels)
+  }
+}
+
+/// Mutable image data of `width * height` pixels with `channels` interleaved
+/// samples, borrowed from a buffer, see [`ImageView`]
+pub struct ImageViewMut<'a, T> {
+  data: &'a mut [T],
+  width: usize,
+  height: usize,
+  channels: usize,
+}
+
+impl<'a, T> ImageViewMut<'a, T> {
+  /// View of `data`, which holds `width * height` pixels of `channels` samples
+  ///
+  /// # Panics
+  /// Panics if the length of `data` doesn't match the dimensions.
+  pub fn new(data: &'a mut [T], width: usize, height: usize, channels: usize) -> Self {
+    assert_eq!(
+      data.len(),
+      width * height * channels,
+      "Image data doesn't match {}x{} pixels with {} channels",
+      width,
+      height,
+      channels
+    );
+    Self { data, width, height, channels }
+  }
+
+  /// View of `width * height` pixels with N channels
+  pub fn from_array_slice<const N: usize>(data: &'a mut [[T; N]], width: usize, height: usize) -> Self {
+    Self::new(data.as_flattened_mut(), width, height, N)
+  }
+
+  /// Pixels as arrays of N samples, `None` if the image has not N channels
+  pub fn as_array_slice<const N: usize>(&self) -> Option<&[[T; N]]> {
+    (N == self.channels).then(|| self.data.as_chunks::<N>().0)
+  }
+
+  /// Mutable pixels as arrays of N samples, `None` if the image has not N channels
+  pub fn as_array_slice_mut<const N: usize>(&mut self) -> Option<&mut [[T; N]]> {
+    (N == self.channels).then(|| self.data.as_chunks_mut::<N>().0)
+  }
+
+  /// All samples
+  pub fn as_slice(&self) -> &[T] {
+    self.data
+  }
+
+  /// All samples, mutable
+  pub fn as_mut_slice(&mut self) -> &mut [T] {
+    self.data
+  }
+
+  /// Immutable view of the same data
+  pub fn as_view(&self) -> ImageView<'_, T> {
+    ImageView::new(self.data, self.width, self.height, self.channels)
+  }
+
+  /// Shorter-lived mutable view, to pass the view on without giving it away
+  pub fn reborrow(&mut self) -> ImageViewMut<'_, T> {
+    ImageViewMut::new(self.data, self.width, self.height, self.channels)
+  }
+
+  pub fn width(&self) -> usize {
+    self.width
+  }
+
+  pub fn height(&self) -> usize {
+    self.height
+  }
+
+  pub fn channels(&self) -> usize {
+    self.channels
+  }
+
+  pub fn dim(&self) -> Dim2 {
+    Dim2::new(self.width, self.height)
+  }
+
+  pub fn rect(&self) -> Rect {
+    Rect::new(Point::default(), self.dim())
+  }
+
+  /// Rows of `width * channels` samples
+  pub fn rows(&self) -> std::slice::ChunksExact<'_, T> {
+    self.data.chunks_exact((self.width * self.channels).max(1))
+  }
+
+  /// Mutable rows of `width * channels` samples
+  pub fn rows_mut(&mut self) -> std::slice::ChunksExactMut<'_, T> {
+    self.data.chunks_exact_mut((self.width * self.channels).max(1))
+  }
+
+  /// Crop to `area` without a new buffer: the rows of `area` are moved to the
+  /// start of the data, the returned view covers them
+  ///
+  /// The owner of the data can truncate it to the length of the returned view.
+  /// Fails if `area` is not inside of the image.
+  pub fn crop_in_place(self, area: Rect) -> crate::Result<ImageViewMut<'a, T>>
+  where
+    T: Copy,
+  {
+    if area.p.x + area.d.w > self.width || area.p.y + area.d.h > self.height {
+      return Err(format!("Crop {:?} is outside of {:?}", area, self).into());
+    }
+    let row_len = area.d.w * self.channels;
+    let data = self.data;
+    // Rows only move to lower positions, so each row is read before it is overwritten
+    for row in 0..area.d.h {
+      let start = ((area.p.y + row) * self.width + area.p.x) * self.channels;
+      data.copy_within(start..start + row_len, row * row_len);
+    }
+    Ok(ImageViewMut::new(&mut data[..row_len * area.d.h], area.d.w, area.d.h, self.channels))
+  }
+}
+
+impl<T> std::fmt::Debug for ImageViewMut<'_, T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "ImageViewMut({}x{}, {} channels)", self.width, self.height, self.channels)
+  }
+}
+
+impl<'a, T> From<ImageViewMut<'a, T>> for ImageView<'a, T> {
+  fn from(view: ImageViewMut<'a, T>) -> Self {
+    Self::new(view.data, view.width, view.height, view.channels)
+  }
+}
+
+impl<'a, T: SubPixel> From<&'a Pix2D<T>> for ImageView<'a, T> {
+  fn from(pixels: &'a Pix2D<T>) -> Self {
+    Self::new(&pixels.data, pixels.width, pixels.height, 1)
+  }
+}
+
+impl<'a, T: SubPixel> From<&'a mut Pix2D<T>> for ImageViewMut<'a, T> {
+  fn from(pixels: &'a mut Pix2D<T>) -> Self {
+    Self::new(&mut pixels.data, pixels.width, pixels.height, 1)
+  }
+}
+
+impl<'a, T, const N: usize> From<&'a Color2D<T, N>> for ImageView<'a, T> {
+  fn from(pixels: &'a Color2D<T, N>) -> Self {
+    Self::from_array_slice(&pixels.data, pixels.width, pixels.height)
+  }
+}
+
+impl<'a, T, const N: usize> From<&'a mut Color2D<T, N>> for ImageViewMut<'a, T> {
+  fn from(pixels: &'a mut Color2D<T, N>) -> Self {
+    Self::from_array_slice(&mut pixels.data, pixels.width, pixels.height)
   }
 }
 
@@ -791,6 +1116,17 @@ mod tests {
     assert_eq!(out.data, expected);
   }
 
+  #[test]
+  fn interleave_is_inverse_of_deinterleave() {
+    for (width, height, cpp, rows, cols) in [(7, 5, 1, 2, 2), (13, 11, 1, 6, 6), (5, 4, 3, 2, 3), (6, 6, 1, 6, 6)] {
+      let image: Vec<u16> = (0..(width * cpp * height) as u16).collect();
+      let pixbuf = Pix2D::new_with(image.clone(), width * cpp, height);
+      let stored = interleave_cols(&interleave_rows(&pixbuf, rows), cpp, cols);
+      let restored = deinterleave_rows(&deinterleave_cols(&stored, cpp, cols), rows);
+      assert_eq!(restored.data, image, "{}x{} cpp {}", width, height, cpp);
+    }
+  }
+
   /// Store an image (cpp = 1) in sub-tile block order per tile
   fn to_block_order(image: &[u16], width: usize, height: usize, tile: (usize, usize), block: (usize, usize)) -> Vec<u16> {
     let mut out = image.to_vec();
@@ -830,5 +1166,68 @@ mod tests {
   fn reorder_sub_tile_blocks_rejects_non_multiple() {
     let mut pixbuf = Pix2D::new_with(vec![0_u16; 16 * 8], 16, 8);
     assert!(reorder_sub_tile_blocks(&mut pixbuf, 1, 8, 4, 3, 2).is_err());
+  }
+
+  #[test]
+  fn image_view_array_slices() {
+    let data: Vec<u16> = (0..12).collect();
+    let view = ImageView::new(&data, 2, 2, 3);
+    let pixels = view.as_array_slice::<3>().expect("three channels");
+    assert_eq!(pixels, &[[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]]);
+    assert!(view.as_array_slice::<4>().is_none());
+    // The pixel arrays are the same memory
+    assert_eq!(pixels.as_ptr().cast::<u16>(), data.as_ptr());
+    let back = ImageView::from_array_slice(pixels, 2, 2);
+    assert_eq!((back.channels(), back.as_slice()), (3, data.as_slice()));
+    assert_eq!(view.rows().count(), 2);
+
+    let mut samples = vec![0.0_f32; 8];
+    let mut view = ImageViewMut::new(&mut samples, 2, 1, 4);
+    assert!(view.as_array_slice_mut::<3>().is_none());
+    view.as_array_slice_mut::<4>().expect("four channels")[1] = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(samples, [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+  }
+
+  #[test]
+  #[should_panic(expected = "doesn't match")]
+  fn image_view_checks_length() {
+    let data = [0_u16; 5];
+    let _ = ImageView::new(&data, 2, 1, 3);
+  }
+
+  /// Channels and samples of anything that converts into a view
+  fn view_info<'a, T: 'a>(image: impl Into<ImageView<'a, T>>) -> (usize, usize) {
+    let view = image.into();
+    (view.channels(), view.as_slice().len())
+  }
+
+  #[test]
+  fn image_view_from_containers() {
+    let pixels = PixU16::new(4, 2);
+    let mut rgb = RgbF32::new(4, 2);
+    assert_eq!(view_info(&pixels), (1, 8));
+    assert_eq!(view_info(&rgb), (3, 24));
+    assert_eq!(view_info(rgb.view()), (3, 24));
+    assert_eq!(view_info(rgb.view_mut()), (3, 24));
+    assert_eq!(view_info(ImageView::new(&[0.5_f32; 6], 1, 2, 3)), (3, 6));
+
+    let mut samples: Vec<u16> = (0..24).collect();
+    let cropped = ImageViewMut::new(&mut samples, 4, 3, 2)
+      .crop_in_place(Rect::new(Point::new(1, 1), Dim2::new(2, 2)))
+      .expect("crop");
+    assert_eq!(
+      (cropped.width(), cropped.height(), cropped.as_slice()),
+      (2, 2, &[10, 11, 12, 13, 18, 19, 20, 21][..])
+    );
+    assert!(
+      ImageViewMut::new(&mut samples, 4, 3, 2)
+        .crop_in_place(Rect::new(Point::new(3, 0), Dim2::new(2, 1)))
+        .is_err()
+    );
+
+    let mono = Pix2D::from(Color2D::<u16, 1>::new_with(vec![[1], [2]], 2, 1));
+    assert_eq!((mono.width, mono.data), (2, vec![1, 2]));
+    let rgb = Color2D::<u16, 3>::new_with(vec![[1, 2, 3], [4, 5, 6]], 2, 1);
+    assert_eq!(rgb.into_flatten(), [1, 2, 3, 4, 5, 6]);
   }
 }

@@ -1,6 +1,8 @@
 use crate::RawImage;
+use crate::camera_profile::CameraProfile;
 use crate::cfa::*;
 use crate::decoders::*;
+use crate::dng::camera_profile_tags::{read_camera_calibration, read_camera_profile, read_extra_camera_profiles, read_gain_table_map_v1, read_string};
 use crate::dng::opcodes::OpcodeList;
 use crate::dng::{DNG_READER_VERSION, DNG_VERSION_V1_1, DngVersionNumber};
 use crate::formats::tiff::Entry;
@@ -11,8 +13,10 @@ use crate::formats::tiff::Value;
 use crate::imgop::Dim2;
 use crate::imgop::Point;
 use crate::imgop::Rect;
+use crate::imgop::blacklevel::{MAX_MASKED_AREAS, check_masked_areas};
 use crate::imgop::matrix::*;
 use crate::imgop::xyz::*;
+use crate::mask::{MaskImage, SemanticMask};
 use crate::tags::DngTag;
 use crate::tags::TiffCommonTag;
 
@@ -96,7 +100,7 @@ impl<'a> Decoder for DngDecoder<'a> {
       // panic!("Camera {} / {} is not in the camera catalog", cam.make, cam.model);
     }
 
-    let blacklevel = self.get_blacklevels(raw)?;
+    let blacklevel = self.get_blacklevels(raw, width, height)?;
     // Default WhiteLevel is 1.0 for floating point and 2^BitsPerSample-1 for integer data
     let whitelevel = match self.get_whitelevels(raw)? {
       Some(whitelevel) => whitelevel,
@@ -119,21 +123,57 @@ impl<'a> Decoder for DngDecoder<'a> {
 
     // DNG versions before 1.1.0.0 use a deviating 16-bit lossless JPEG encoding
     let ljpeg_dng_bug = self.dng_version().is_some_and(|version| version < DNG_VERSION_V1_1);
-    let raw_data = plain_image_from_ifd_ext(raw, file, ljpeg_dng_bug)?;
-    let wb_coeffs = self.get_wb(&cam)?;
-    let mut image = RawImage::new_with_data(cam, raw_data, width * cpp, height, cpp, wb_coeffs, photometric, blacklevel, whitelevel, dummy);
+    let raw_data = plain_image_from_ifd_ext(raw, file, ljpeg_dng_bug, dummy)?;
+    let root = self.tiff.root_ifd();
+    let mut camera_profiles: Vec<CameraProfile> = read_camera_profile(root).into_iter().collect();
+    if !camera_profiles.is_empty() {
+      camera_profiles.extend(read_extra_camera_profiles(&mut file.reader(), root));
+    }
+    // The white balance depends on the camera profile and calibration, it is set below
+    let mut image = RawImage::new_with_data(
+      cam,
+      raw_data,
+      width * cpp,
+      height,
+      cpp,
+      [f32::NAN; 4],
+      photometric,
+      blacklevel,
+      whitelevel,
+      dummy,
+    );
     image.orientation = orientation;
+    // The masked areas are kept, the black level is that of the BlackLevel tags
+    let active_area = image.active_area.unwrap_or_else(|| Rect::new(Point::zero(), Dim2::new(width, height)));
+    image.blackareas = self.get_masked_areas(raw, Dim2::new(width, height), active_area);
     image.linearization_table = self.get_linearization_table(raw, &image.data)?;
-    image.baseline_exposure = self
-      .tiff
-      .root_ifd()
-      .get_entry(DngTag::BaselineExposure)
-      .and_then(|entry| entry.value.get_f32(0).ok().flatten());
-    image.baseline_exposure_offset = self
-      .tiff
-      .root_ifd()
-      .get_entry(DngTag::BaselineExposureOffset)
-      .and_then(|entry| entry.value.get_f32(0).ok().flatten());
+    image.baseline_exposure = root.get_entry(DngTag::BaselineExposure).and_then(|entry| entry.value.get_f32(0).ok().flatten());
+    // Masks are image data, they are skipped with the pixels
+    if !dummy {
+      image.transparency_mask = self.read_transparency_mask(file, Dim2::new(width, height));
+      image.semantic_masks = self.read_semantic_masks(file);
+    }
+    if let Some(planes) = camera_profiles.first().and_then(CameraProfile::color_planes) {
+      image.camera_calibration = read_camera_calibration(root, planes);
+      image.analog_balance = root
+        .get_entry(DngTag::AnalogBalance)
+        .and_then(|entry| {
+          (0..entry.count() as usize)
+            .map(|i| entry.value.get_f32(i).ok().flatten())
+            .collect::<Option<Vec<f32>>>()
+        })
+        .filter(|balance| {
+          let valid = balance.len() == planes;
+          if !valid {
+            log::warn!("AnalogBalance has {} values, expected {}", balance.len(), planes);
+          }
+          valid
+        });
+    }
+    image.camera_profiles = camera_profiles;
+    image.as_shot_profile_name = read_string(root, DngTag::AsShotProfileName);
+    image.gain_table_map = read_gain_table_map_v1(raw);
+    image.wb_coeffs = self.get_wb(&image)?;
 
     // Opcode extraction
 
@@ -236,32 +276,15 @@ impl<'a> Decoder for DngDecoder<'a> {
         IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::ChromaBlurRadius);
         IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::AntiAliasStrength);
         IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::NoiseReductionApplied);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::ProfileGainTableMap);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::CameraCalibration1);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::CameraCalibration2);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::CameraCalibration3);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::ForwardMatrix1);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::ForwardMatrix2);
-        IFD::copy_tag(&mut ifd, self.get_raw_ifd()?, DngTag::ForwardMatrix3);
+        // ProfileGainTableMap is written from RawImage
         Some(Rc::new(ifd))
       }
       WellKnownIFD::VirtualDngRootTags => {
+        // Camera profiles, CameraCalibration, AnalogBalance and AsShotProfileName
+        // are written from RawImage.
         let mut ifd = IFD::default();
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileEmbedPolicy);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileHueSatMapData1);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileHueSatMapData2);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileHueSatMapData3);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileHueSatMapDims);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileHueSatMapEncoding);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileLookTableData);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileLookTableDims);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileLookTableEncoding);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileName);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileCopyright);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::ProfileToneCurve);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DNGPrivateData);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::MakerNoteSafety);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::AnalogBalance);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::BaselineExposure);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::BaselineNoise);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::BaselineSharpness);
@@ -271,15 +294,11 @@ impl<'a> Decoder for DngDecoder<'a> {
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::AsShotPreProfileMatrix);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::CurrentICCProfile);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::CurrentPreProfileMatrix);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::AsShotProfileName);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DefaultBlackRender);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::BaselineExposureOffset);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DepthFormat);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DepthNear);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DepthFar);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DepthUnits);
         IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::DepthMeasureType);
-        IFD::copy_tag(&mut ifd, self.tiff.root_ifd(), DngTag::RGBTables);
         Some(Rc::new(ifd))
       }
       _ => return Ok(None),
@@ -313,6 +332,66 @@ impl<'a> DngDecoder<'a> {
     } else {
       Err(RawlerError::DecoderFailed(format!("TODO: Unsupported DNG compression")))
     }
+  }
+
+  /// IFDs with image data and NewSubFileType `subfile_type`
+  fn subfile_ifds(&self, subfile_type: u32) -> Vec<&IFD> {
+    self
+      .tiff
+      .find_ifds_with_tag(TiffCommonTag::Compression)
+      .into_iter()
+      .filter(|ifd| ifd.get_entry(TiffCommonTag::NewSubFileType).map(|e| e.force_u32(0)) == Some(subfile_type))
+      .collect()
+  }
+
+  /// Transparency mask (NewSubFileType 4) of a raw image of `dim` pixels. It
+  /// is ignored with a warning if it can't be read or doesn't match the raw image.
+  fn read_transparency_mask(&self, file: &RawSource, dim: Dim2) -> Option<MaskImage> {
+    let ifd = self.subfile_ifds(4).into_iter().next()?;
+    let mask = read_mask_image(ifd, file, PhotometricInterpretation::TransparencyMask)
+      .and_then(|mask| {
+        if mask.dim() == dim {
+          Ok(mask)
+        } else {
+          Err(format!("it has {}x{} pixels, the raw image {}x{}", mask.width, mask.height, dim.w, dim.h).into())
+        }
+      })
+      .map_err(|err| log::warn!("DNG: transparency mask is ignored: {}", err))
+      .ok()?;
+    log::debug!("DNG: transparency mask of {}x{} pixels, {} bits", mask.width, mask.height, mask.bps);
+    Some(mask)
+  }
+
+  /// Semantic masks (NewSubFileType 65540). Masks that can't be read are
+  /// ignored with a warning.
+  fn read_semantic_masks(&self, file: &RawSource) -> Vec<SemanticMask> {
+    self
+      .subfile_ifds(0x10004)
+      .into_iter()
+      .filter_map(|ifd| {
+        let result = read_mask_image(ifd, file, PhotometricInterpretation::PhotometricMask).and_then(|image| {
+          let name = read_string(ifd, DngTag::SemanticName).ok_or("SemanticName is missing")?;
+          let instance_id = read_string(ifd, DngTag::SemanticInstanceID);
+          let sub_area = ifd.get_entry(DngTag::MaskSubArea).and_then(|entry| {
+            let area: [u32; 4] = std::array::from_fn(|i| entry.force_u32(i));
+            // [top, left, full width, full height]
+            let valid = entry.count() == 4 && area[0] as usize + image.height <= area[3] as usize && area[1] as usize + image.width <= area[2] as usize;
+            if !valid {
+              log::warn!("DNG: MaskSubArea {:?} of semantic mask '{}' is invalid and ignored", area, name);
+            }
+            valid.then_some(area)
+          });
+          Ok(SemanticMask {
+            name,
+            instance_id,
+            sub_area,
+            image,
+          })
+        });
+        result.map_err(|err| log::warn!("DNG: semantic mask is ignored: {}", err)).ok()
+      })
+      .inspect(|mask| log::debug!("DNG: semantic mask '{}' of {}x{} pixels", mask.name, mask.image.width, mask.image.height))
+      .collect()
   }
 
   fn make_camera(&self, raw: &IFD, width: usize, height: usize, photometric_int: u32) -> Result<Camera> {
@@ -349,7 +428,25 @@ impl<'a> DngDecoder<'a> {
 
     // Only CFA images have a CFA pattern
     let cfa = if photometric_int == 32803 { self.get_cfa(raw)? } else { CFA::default() };
-    let color_matrix = self.get_color_matrix()?;
+    let plane_color = if photometric_int == 32803 {
+      self.get_plane_color(raw)
+    } else {
+      PlaneColor::default()
+    };
+    // Matrices of the primary camera profile by illuminant
+    let mut color_matrix = HashMap::new();
+    let mut reduction_matrix = HashMap::new();
+    if let Some(profile) = read_camera_profile(self.tiff.root_ifd()) {
+      for slot in profile.slots() {
+        let illuminant = profile.illuminant(slot);
+        if let Some(matrix) = &profile.color_matrix[slot] {
+          color_matrix.entry(illuminant).or_insert_with(|| matrix.clone());
+        }
+        if let Some(matrix) = &profile.reduction_matrix[slot] {
+          reduction_matrix.entry(illuminant).or_insert_with(|| matrix.clone());
+        }
+      }
+    }
     // A LinearizationTable is not applied while decoding, so the
     // image data keeps the stored bit depth.
     let real_bps = raw.get_entry(TiffCommonTag::BitsPerSample).map(|v| v.force_usize(0)).unwrap_or(16);
@@ -364,9 +461,10 @@ impl<'a> DngDecoder<'a> {
       blacklevel: None,
       blackareah: None,
       blackareav: None,
-      xyz_to_cam: Default::default(),
       color_matrix,
+      reduction_matrix,
       cfa,
+      plane_color,
       active_area,
       crop_area,
       real_bps,
@@ -374,7 +472,7 @@ impl<'a> DngDecoder<'a> {
     })
   }
 
-  fn get_wb(&self, cam: &Camera) -> Result<[f32; 4]> {
+  fn get_wb(&self, image: &RawImage) -> Result<[f32; 4]> {
     if let Some(levels) = self.tiff.get_entry(DngTag::AsShotNeutral) {
       // One value per color plane (1, 3 or 4)
       let mut wb = [f32::NAN; 4];
@@ -383,10 +481,18 @@ impl<'a> DngDecoder<'a> {
       }
       Ok(wb)
     } else if let Some(levels) = self.tiff.get_entry(DngTag::AsShotWhiteXY) {
-      // TODO: improve once AnalogBalance and CC is properly implemented
-      if let Some(flat_colormatrix) = cam.color_matrix.get(&Illuminant::D65)
-        && let Some(colormatrix) = transform_1d::<3, 3>(flat_colormatrix)
-      {
+      // XYZtoCamera = AB * CC * CM of the calibration slot used for development
+      let xyz2cam = image.best_calibration_slot().and_then(|slot| {
+        let mut xyz2cam = transform_1d::<3, 3>(slot.color_matrix)?;
+        if let Some(calibration) = slot.camera_calibration.and_then(|matrix| transform_1d::<3, 3>(matrix)) {
+          xyz2cam = multiply(&calibration, &xyz2cam);
+        }
+        if let Some(balance) = image.analog_balance.as_deref().and_then(|balance| <[f32; 3]>::try_from(balance).ok()) {
+          xyz2cam = multiply(&diagonal(&balance), &xyz2cam);
+        }
+        Some(xyz2cam)
+      });
+      if let Some(colormatrix) = xyz2cam {
         let wb_coeff = xy_whitepoint_to_wb_coeff(levels.force_f32(0), levels.force_f32(1), &colormatrix);
         Ok([wb_coeff[0], wb_coeff[1], wb_coeff[2], f32::NAN])
       } else {
@@ -397,10 +503,15 @@ impl<'a> DngDecoder<'a> {
     }
   }
 
-  fn get_blacklevels(&self, raw: &IFD) -> Result<Option<BlackLevel>> {
+  /// Black levels of the raw IFD of an image of `width` x `height` pixels
+  ///
+  /// The pattern is relative to the ActiveArea in DNG files, it is rotated to
+  /// start at the top-left sample of the image data. BlackLevelDeltaH and
+  /// BlackLevelDeltaV stay relative to the ActiveArea.
+  fn get_blacklevels(&self, raw: &IFD, width: usize, height: usize) -> Result<Option<BlackLevel>> {
     let cpp = raw.get_entry(TiffCommonTag::SamplesPerPixel).map(|entry| entry.force_usize(0)).unwrap_or(1);
     if let Some(entry) = raw.get_entry(TiffCommonTag::BlackLevels) {
-      let levels = match &entry.value {
+      let levels: Vec<Rational> = match &entry.value {
         Value::Short(black) => black.iter().copied().map(Rational::from).collect(),
         Value::Long(black) => black.iter().copied().map(Rational::from).collect(),
         Value::Rational(black) => black.clone(),
@@ -418,7 +529,37 @@ impl<'a> DngDecoder<'a> {
           log::warn!("File has BlackLevelRepeatDim tag but with invalid length: {}", value.len());
         }
       }
-      Ok(Some(BlackLevel::new(&levels, repeat.1, repeat.0, cpp)))
+      let (rows, cols) = repeat;
+      if rows == 0 || cols == 0 || levels.len() != rows * cols * cpp {
+        return Err(RawlerError::DecoderFailed(format!(
+          "DNG: BlackLevel has {} values, expected {} for {}x{} pixels with {} samples",
+          levels.len(),
+          rows * cols * cpp,
+          cols,
+          rows,
+          cpp
+        )));
+      }
+      // Without ActiveArea, the whole image is active
+      let [top, left, bottom, right] = self.get_active_area_borders(raw).unwrap_or([0, 0, height, width]);
+      let delta = |tag: DngTag, count: usize| match raw.get_entry(tag).map(|entry| &entry.value) {
+        Some(Value::SRational(deltas)) if deltas.len() == count => deltas.clone(),
+        Some(value) => {
+          log::warn!(
+            "DNG: ignoring {:?} with {} values of type {}, expected {} SRATIONAL",
+            tag,
+            value.count(),
+            value.value_type_name(),
+            count
+          );
+          Vec::new()
+        }
+        None => Vec::new(),
+      };
+      let delta_h = delta(DngTag::BlackLevelDeltaH, right.saturating_sub(left));
+      let delta_v = delta(DngTag::BlackLevelDeltaV, bottom.saturating_sub(top));
+      let blacklevel = BlackLevel::new(&levels, cols, rows, cpp).with_deltas(delta_h, delta_v);
+      Ok(Some(blacklevel.shift_pattern((cols - left % cols) % cols, (rows - top % rows) % rows)))
     } else {
       Ok(None)
     }
@@ -458,13 +599,29 @@ impl<'a> DngDecoder<'a> {
     let cfa = CFA::new_from_tag(pattern);
     // If DNG has active area, we need to calulate back the CFA pattern,
     // because for DNG the CFAPattern is relative to ActiveArea and we
-    // use (0, 0) as starting point.
+    // use (0, 0) as starting point: the pattern is rotated in the opposite
+    // direction of the writer.
     if let Some(active_area) = self.get_active_area_borders(raw) {
       let top = active_area[0];
       let left = active_area[1];
-      Ok(cfa.shift(left % cfa.width, top % cfa.height))
+      Ok(cfa.shift((cfa.width - left % cfa.width) % cfa.width, (cfa.height - top % cfa.height) % cfa.height))
     } else {
       Ok(cfa)
+    }
+  }
+
+  /// CFAPlaneColor of the raw IFD, defaults to red, green, blue
+  fn get_plane_color(&self, raw: &IFD) -> PlaneColor {
+    let Some(entry) = raw.get_entry(DngTag::CFAPlaneColor) else {
+      return PlaneColor::default();
+    };
+    let colors: Option<Vec<CFAColor>> = (0..entry.count() as usize).map(|i| CFAColor::try_from(entry.force_u16(i) as u8).ok()).collect();
+    match colors {
+      Some(colors) if !colors.is_empty() => PlaneColor { colors },
+      _ => {
+        log::warn!("DNG: invalid CFAPlaneColor {:?}, using red, green, blue", entry.value);
+        PlaneColor::default()
+      }
     }
   }
 
@@ -497,49 +654,78 @@ impl<'a> DngDecoder<'a> {
     None
   }
 
-  fn _get_masked_areas(&self, raw: &IFD) -> Vec<Rect> {
-    let mut areas = Vec::new();
-
-    if let Some(masked_area) = raw.get_entry(TiffCommonTag::MaskedAreas) {
-      for x in (0..masked_area.count() as usize).step_by(4) {
-        areas.push(Rect::new_with_points(
-          Point::new(masked_area.force_usize(x), masked_area.force_usize(x + 1)),
-          Point::new(masked_area.force_usize(x + 2), masked_area.force_usize(x + 3)),
-        ));
-      }
+  /// MaskedAreas of the raw IFD of an image of `dim` pixels with the
+  /// ActiveArea `active_area`
+  ///
+  /// The first [`MAX_MASKED_AREAS`] rectangles are used. Invalid areas are
+  /// ignored, see [`check_masked_areas`].
+  fn get_masked_areas(&self, raw: &IFD, dim: Dim2, active_area: Rect) -> Vec<Rect> {
+    let Some(entry) = raw.get_entry(DngTag::MaskedAreas) else {
+      return Vec::new();
+    };
+    let count = entry.count() as usize;
+    if !matches!(entry.value, Value::Short(_) | Value::Long(_)) || !count.is_multiple_of(4) {
+      log::warn!(
+        "DNG: ignoring MaskedAreas with {} values of type {}, expected rectangles of 4 SHORT or LONG",
+        count,
+        entry.value_type_name()
+      );
+      return Vec::new();
     }
-
+    if count / 4 > MAX_MASKED_AREAS {
+      log::debug!("DNG: MaskedAreas has {} rectangles, using the first {}", count / 4, MAX_MASKED_AREAS);
+    }
+    let mut areas = Vec::new();
+    for i in (0..count).step_by(4).take(MAX_MASKED_AREAS) {
+      let [top, left, bottom, right] = [0, 1, 2, 3].map(|j| entry.force_usize(i + j));
+      if top > bottom || left > right {
+        log::warn!(
+          "DNG: ignoring MaskedAreas, rectangle (t={}, l={}, b={}, r={}) is invalid",
+          top,
+          left,
+          bottom,
+          right
+        );
+        return Vec::new();
+      }
+      areas.push(Rect::new_with_points(Point::new(left, top), Point::new(right, bottom)));
+    }
+    if let Err(err) = check_masked_areas(&areas, dim, active_area) {
+      log::warn!("DNG: ignoring MaskedAreas: {}", err);
+      return Vec::new();
+    }
     areas
   }
+}
 
-  fn get_color_matrix(&self) -> Result<HashMap<Illuminant, FlatColorMatrix>> {
-    let mut result = HashMap::new();
-
-    let mut read_matrix = |cal: DngTag, mat: DngTag| -> Result<()> {
-      if let Some(c) = self.tiff.get_entry(mat) {
-        let illuminant_val = self.tiff.get_entry(cal).map(|e| e.force_u16(0)).unwrap_or(21);
-        let illuminant: Illuminant = illuminant_val.try_into().unwrap_or(Illuminant::D65);
-
-        let mut matrix = FlatColorMatrix::new();
-        for i in 0..c.count() as usize {
-          matrix.push(c.force_f32(i));
-        }
-
-        if !matrix.is_empty() && matrix.len() <= 12 {
-          result.insert(illuminant, matrix);
-        } else {
-          log::warn!("Invalid ColorMatrix dimensions for illuminant {:?}: length {}", illuminant, matrix.len());
-        }
-      }
-      Ok(())
-    };
-
-    read_matrix(DngTag::CalibrationIlluminant1, DngTag::ColorMatrix1)?;
-    read_matrix(DngTag::CalibrationIlluminant2, DngTag::ColorMatrix2)?;
-    // TODO: add 3
-
-    Ok(result)
+/// Pixel data of a mask IFD with the PhotometricInterpretation `photometric`
+///
+/// Integer masks of 8 or 16 bits and floating point masks are supported.
+fn read_mask_image(ifd: &IFD, file: &RawSource, photometric: PhotometricInterpretation) -> Result<MaskImage> {
+  let width = fetch_tiff_tag!(ifd, TiffCommonTag::ImageWidth).force_usize(0);
+  let height = fetch_tiff_tag!(ifd, TiffCommonTag::ImageLength).force_usize(0);
+  let cpp = ifd.get_entry(TiffCommonTag::SamplesPerPixel).map(|entry| entry.force_usize(0)).unwrap_or(1);
+  let bps = ifd.get_entry(TiffCommonTag::BitsPerSample).map(|entry| entry.force_u32(0)).unwrap_or(1);
+  let found = PhotometricInterpretation::extract(ifd)?;
+  if found != Some(photometric) {
+    return Err(format!("PhotometricInterpretation {:?} instead of {:?}", found, photometric).into());
   }
+  if cpp != 1 {
+    return Err(format!("{} samples per pixel", cpp).into());
+  }
+  let float = SampleFormat::extract(ifd)? == Some(SampleFormat::IEEEFP);
+  if !float && !(8..=16).contains(&bps) {
+    return Err(format!("{} bit integer samples are not supported", bps).into());
+  }
+  let data = plain_image_from_ifd_ext(ifd, file, false, false)?;
+  let len = match &data {
+    RawImageData::Integer(samples) => samples.len(),
+    RawImageData::Float(samples) => samples.len(),
+  };
+  if len != width * height {
+    return Err(format!("{} samples for {}x{} pixels", len, width, height).into());
+  }
+  Ok(MaskImage::new(width, height, bps, data))
 }
 
 #[cfg(test)]
@@ -548,16 +734,21 @@ mod tests {
 
   use super::DngDecoder;
   use crate::RawImage;
+  use crate::camera_profile::{CameraCalibration, CameraProfile, GainData, GainTableMap, IlluminantData, ProfileDynamicRange, RgbTable, RgbTables, TableData};
   use crate::cfa::CFA;
   use crate::decoders::{Camera, RawDecodeParams};
   use crate::dng::writer::DngWriter;
   use crate::dng::{
-    CropMode, DNG_VERSION_V1_0, DNG_VERSION_V1_1, DNG_VERSION_V1_4, DNG_VERSION_V1_6, DngCompression, DngPhotometricConversion, DngVersionNumber,
+    CompressionParams, CropMode, DNG_VERSION_V1_0, DNG_VERSION_V1_1, DNG_VERSION_V1_4, DNG_VERSION_V1_7_1, DngCompression, DngPhotometricConversion,
+    DngVersionNumber,
   };
+  use crate::formats::tiff::PhotometricInterpretation;
   use crate::formats::tiff::Rational;
   use crate::formats::tiff::SampleFormat;
   use crate::formats::tiff::Value;
   use crate::formats::tiff::{DirectoryWriter, GenericTiffReader};
+  use crate::imgop::{Dim2, Point, Rect};
+  use crate::mask::{MaskImage, SemanticMask};
   use crate::pixarray::PixU16;
   use crate::rawimage::{BlackLevel, CFAConfig, RawImageData, RawPhotometricInterpretation, WhiteLevel};
   use crate::rawsource::RawSource;
@@ -596,7 +787,13 @@ mod tests {
     let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
     dng.load_base_tags(rawimage)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(rawimage, CropMode::None, compression, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      rawimage,
+      CropMode::None,
+      compression,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     modify(frame.ifd_mut());
     frame.finalize()?;
     dng.close()?;
@@ -607,6 +804,26 @@ mod tests {
     let source = RawSource::new_from_slice(data);
     let decoder = crate::get_decoder(&source)?;
     Ok(decoder.raw_image(&source, &RawDecodeParams::default(), false)?)
+  }
+
+  /// A dummy decode skips the pixels of strips (uncompressed) and tiles
+  /// (lossless JPEG), the metadata is the same as for a full decode
+  #[test]
+  fn dummy_decode_skips_pixels() -> TestResult {
+    for compression in [DngCompression::Uncompressed, DngCompression::Lossless] {
+      let data = write_dng_with(&synthetic_rawimage(), compression, |_| {})?;
+      let source = RawSource::new_from_slice(&data);
+      let decoder = crate::get_decoder(&source)?;
+      let full = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
+      let dummy = decoder.raw_image(&source, &RawDecodeParams::default(), true)?;
+      assert!(matches!(&full.data, RawImageData::Integer(pixels) if pixels.len() == 16 * 16));
+      assert!(matches!(&dummy.data, RawImageData::Integer(pixels) if pixels.is_empty()), "{:?}", compression);
+      assert_eq!((dummy.width, dummy.height, dummy.cpp), (full.width, full.height, full.cpp));
+      assert_eq!(dummy.blacklevel, full.blacklevel);
+      assert_eq!(dummy.whitelevel, full.whitelevel);
+      assert_eq!(dummy.camera_profiles, full.camera_profiles);
+    }
+    Ok(())
   }
 
   #[test]
@@ -620,6 +837,74 @@ mod tests {
   }
 
   #[test]
+  fn masked_areas_roundtrip() -> TestResult {
+    let mut rawimage = synthetic_rawimage();
+    rawimage.blacklevel = BlackLevel::new(&[64_u32; 4], 2, 2, 1);
+    rawimage.active_area = Some(Rect::new(Point::new(3, 2), Dim2::new(12, 14)));
+    // Rows above and columns left of the ActiveArea, top and left differ
+    rawimage.blackareas = vec![Rect::new(Point::new(3, 0), Dim2::new(12, 2)), Rect::new(Point::new(0, 2), Dim2::new(2, 14))];
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(&rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      &rawimage,
+      CropMode::ActiveArea,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.close()?;
+
+    let decoded = decode_dng(&buf.into_inner())?;
+    assert_eq!(decoded.active_area, rawimage.active_area);
+    assert_eq!(decoded.blackareas, rawimage.blackareas);
+    // The black level is not measured in the masked areas
+    assert_eq!(decoded.blacklevel, rawimage.blacklevel);
+    Ok(())
+  }
+
+  /// Masked areas of a DNG file with the ActiveArea (2, 2, 16, 16) and the MaskedAreas `areas`
+  fn decode_masked_areas(areas: Value) -> TestResult<Vec<Rect>> {
+    let data = write_dng(&synthetic_rawimage(), |ifd| {
+      ifd.add_tag(DngTag::ActiveArea, [2_u16, 2, 16, 16]);
+      ifd.add_tag(DngTag::MaskedAreas, areas);
+    })?;
+    Ok(decode_dng(&data)?.blackareas)
+  }
+
+  #[test]
+  fn masked_areas_short_and_long() -> TestResult {
+    let expected = [Rect::new(Point::new(2, 0), Dim2::new(14, 2)), Rect::new(Point::new(0, 2), Dim2::new(2, 14))];
+    assert_eq!(decode_masked_areas(Value::Short(vec![0, 2, 2, 16, 2, 0, 16, 2]))?, expected);
+    assert_eq!(decode_masked_areas(Value::Long(vec![0, 2, 2, 16, 2, 0, 16, 2]))?, expected);
+    // The first four rectangles are used
+    let pixels = Value::Short(vec![0, 0, 1, 1, 0, 1, 1, 2, 1, 0, 2, 1, 1, 1, 2, 2, 0, 5, 1, 6]);
+    let pixel = |x: usize, y: usize| Rect::new(Point::new(x, y), Dim2::new(1, 1));
+    assert_eq!(decode_masked_areas(pixels)?, [pixel(0, 0), pixel(1, 0), pixel(0, 1), pixel(1, 1)]);
+    Ok(())
+  }
+
+  #[test]
+  fn invalid_masked_areas_are_ignored() -> TestResult {
+    for areas in [
+      // Not a multiple of 4 values or not SHORT or LONG
+      Value::Short(vec![0, 0, 2, 16, 0, 0]),
+      Value::Rational(vec![Rational::new(0, 1), Rational::new(0, 1), Rational::new(2, 1), Rational::new(16, 1)]),
+      // Bottom above top
+      Value::Short(vec![2, 0, 0, 2]),
+      // Exceeds the image, overlaps the ActiveArea or another area
+      Value::Short(vec![0, 0, 2, 17]),
+      Value::Short(vec![0, 0, 3, 16]),
+      Value::Short(vec![0, 0, 2, 16, 1, 0, 16, 2]),
+    ] {
+      assert_eq!(decode_masked_areas(areas.clone())?, [], "{:?}", areas);
+    }
+    Ok(())
+  }
+
+  #[test]
   fn raw_ifd_requires_subfile_type_zero() -> TestResult {
     let rawimage = synthetic_rawimage();
     let mut buf = Cursor::new(Vec::new());
@@ -627,10 +912,16 @@ mod tests {
     dng.load_base_tags(&rawimage)?;
     // Transparency mask (NewSubFileType 4) with a different size, written before the raw image
     let mut mask = dng.subframe(4);
-    mask.rgb_image_u8(&[0; 8 * 8 * 3], 8, 8, DngCompression::Uncompressed, 1)?;
+    mask.rgb_image_u8(&[0; 8 * 8 * 3], 8, 8, DngCompression::Uncompressed, &CompressionParams::default())?;
     mask.finalize()?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
 
@@ -646,7 +937,13 @@ mod tests {
     let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
     dng.load_base_tags(&rawimage)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.root_ifd_mut().add_tag(DngTag::AsShotNeutral, as_shot_neutral);
     dng.close()?;
@@ -665,6 +962,59 @@ mod tests {
     let wb = decode_wb(&[Rational::new(1, 2), Rational::new(1, 1), Rational::new(1, 4)])?;
     assert_eq!(wb[..3], [2.0, 1.0, 4.0]);
     assert!(wb[3].is_nan());
+    Ok(())
+  }
+
+  /// AsShotWhiteXY is mapped to the camera neutral by AB * CC * CM
+  #[test]
+  fn as_shot_white_xy_with_calibration() -> TestResult {
+    use crate::imgop::{
+      matrix::{diagonal, multiply, transform_2d},
+      xyz::{Illuminant, xy_whitepoint_to_wb_coeff},
+    };
+
+    let color_matrix = [[0.6722, -0.0635, -0.0963], [-0.4287, 1.246, 0.2028], [-0.0908, 0.2162, 0.5668]];
+    let calibration = [[1.0, 0.1, 0.0], [0.0, 0.9, 0.05], [0.0, 0.0, 1.1]];
+    let balance = [1.0, 0.5, 2.0];
+    let mut rawimage = synthetic_rawimage();
+    let mut profile = CameraProfile::default();
+    profile.calibration_illuminant[0] = Some(Illuminant::D65);
+    profile.color_matrix[0] = Some(transform_2d(&color_matrix));
+    rawimage.camera_profiles = vec![profile];
+    rawimage.camera_calibration = CameraCalibration {
+      matrices: [Some(transform_2d(&calibration)), None, None],
+      signature: None,
+    };
+    rawimage.analog_balance = Some(balance.to_vec());
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(&rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.root_ifd_mut().remove_tag(DngTag::AsShotNeutral);
+    dng
+      .root_ifd_mut()
+      .add_tag(DngTag::AsShotWhiteXY, [Rational::new(3127, 10000), Rational::new(3290, 10000)]);
+    dng.close()?;
+
+    let wb = decode_dng(&buf.into_inner())?.wb_coeffs;
+    let xyz2cam = multiply(&diagonal(&balance), &multiply(&calibration, &color_matrix));
+    let expected = xy_whitepoint_to_wb_coeff(0.3127, 0.329, &xyz2cam);
+    for (coeff, expected) in wb.iter().zip(expected) {
+      assert!((coeff - expected).abs() < 1e-4, "{:?} != {:?}", wb, expected);
+    }
+    assert!(wb[3].is_nan());
+    // Without AB * CC the white balance would differ
+    let uncalibrated = xy_whitepoint_to_wb_coeff(0.3127, 0.329, &color_matrix);
+    assert!(wb.iter().zip(uncalibrated).any(|(coeff, other)| (coeff - other).abs() > 0.01));
     Ok(())
   }
 
@@ -691,7 +1041,7 @@ mod tests {
     data[entry + 8..entry + 12].copy_from_slice(&[1, 8, 0, 0]);
     let decoder = dng_decoder(&data)?;
     assert_eq!(decoder.dng_backward_version(), Some(DngVersionNumber([1, 8, 0, 0])));
-    assert_eq!(decoder.dng_version(), Some(DNG_VERSION_V1_6));
+    assert_eq!(decoder.dng_version(), Some(DNG_VERSION_V1_7_1));
     Ok(())
   }
 
@@ -701,7 +1051,13 @@ mod tests {
     let mut buf = Cursor::new(Vec::new());
     let mut dng = DngWriter::new_with_version(&mut buf, DngVersionNumber([1, 4, 2, 1]), DNG_VERSION_V1_4)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     let mut data = buf.into_inner();
@@ -725,7 +1081,13 @@ mod tests {
     let mut dng = DngWriter::new_with_version(&mut buf, dng_version, DNG_VERSION_V1_0)?;
     dng.load_base_tags(&rawimage)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Lossless, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Lossless,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     Ok((buf.into_inner(), pixels))
@@ -774,7 +1136,13 @@ mod tests {
     dng.load_base_tags(&rawimage)?;
     let offset = dng.dng.write_data(compressed)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(&rawimage, CropMode::None, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     // Replace the 16 bit image data by the deflate compressed data
     let ifd = frame.ifd_mut();
     ifd.add_tag(TiffCommonTag::BitsPerSample, bits);
@@ -970,6 +1338,142 @@ mod tests {
     Ok(())
   }
 
+  /// Synthetic 16x16 CYGM image with color matrices for A and D65
+  fn synthetic_cygm_rawimage() -> RawImage {
+    use crate::cfa::PlaneColor;
+    use crate::imgop::{
+      matrix::{multiply, transform_2d},
+      xyz::{Illuminant, XYZ_TO_SRGB_D65},
+    };
+
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new("CYGM");
+    camera.plane_color = PlaneColor::new("CYGM");
+    camera.clean_make = "DNGLab".into();
+    camera.clean_model = "Synthetic".into();
+    // cyan = G + B, yellow = R + G, green = G, magenta = R + B
+    let rgb2cam = [[0.0, 1.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]];
+    let xyz2cam = transform_2d(&multiply(&rgb2cam, &XYZ_TO_SRGB_D65));
+    camera.color_matrix.insert(Illuminant::A, xyz2cam.iter().map(|v| v * 1.1).collect());
+    camera.color_matrix.insert(Illuminant::D65, xyz2cam);
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    RawImage::new(
+      camera,
+      PixU16::new_with(synthetic_pixels(), 16, 16),
+      1,
+      [1.0, 1.0, 1.0, 1.0],
+      photometric,
+      Some(BlackLevel::new(&[0_u32, 0, 0, 0], 2, 2, 1)),
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
+    )
+  }
+
+  #[test]
+  fn cfa_plane_color_roundtrip() -> TestResult {
+    use crate::cfa::PlaneColor;
+
+    let rawimage = synthetic_cygm_rawimage();
+    let decoded = decode_dng(&write_dng(&rawimage, |_| {})?)?;
+    assert_eq!(decoded.camera.plane_color.colors, PlaneColor::new("CYGM").colors);
+    // Without CFAPlaneColor, the planes are red, green, blue
+    let decoded = decode_dng(&write_dng(&rawimage, |ifd| ifd.remove_tag(DngTag::CFAPlaneColor))?)?;
+    assert_eq!(decoded.camera.plane_color.colors, PlaneColor::default().colors);
+    Ok(())
+  }
+
+  #[test]
+  fn reduction_matrix_roundtrip() -> TestResult {
+    use crate::formats::tiff::reader::TiffReader;
+    use crate::imgop::xyz::Illuminant;
+
+    let mut rawimage = synthetic_cygm_rawimage();
+    // Matrix of the camera definition for A, the matrix for D65 is calculated
+    let provided = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0];
+    rawimage.camera_profiles[0].reduction_matrix[0] = Some(provided.clone());
+    let data = write_dng(&rawimage, |_| {})?;
+
+    // ReductionMatrix1 and 2 belong to ColorMatrix1 (A) and ColorMatrix2 (D65)
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    let illuminant = |tag| tiff.root_ifd().get_entry(tag).map(|entry| entry.force_u16(0));
+    assert_eq!(illuminant(DngTag::CalibrationIlluminant1), Some(u16::from(Illuminant::A)));
+    assert_eq!(illuminant(DngTag::CalibrationIlluminant2), Some(u16::from(Illuminant::D65)));
+    let count = |tag| tiff.root_ifd().get_entry(tag).map(|entry| entry.count());
+    assert_eq!((count(DngTag::ReductionMatrix1), count(DngTag::ReductionMatrix2)), (Some(12), Some(12)));
+
+    let decoded = decode_dng(&data)?;
+    let profile = decoded.primary_camera_profile().ok_or("no camera profile")?;
+    assert_eq!(profile.illuminant(0), Illuminant::A);
+    assert_eq!(profile.reduction_matrix[0], Some(provided));
+    let calculated = rawimage.camera_profiles[0].calc_reduction_matrix().ok_or("no reduction matrix")?;
+    let read = profile.reduction_matrix[1].as_ref().ok_or("ReductionMatrix2 missing")?;
+    for (read, expected) in read.iter().zip(calculated.as_flattened()) {
+      assert!((read - expected).abs() < 1e-4, "{:?} != {:?}", read, calculated);
+    }
+    // Decoded matrices are written again as they are
+    assert_eq!(decoded.camera.plane_color.plane_count(), 4);
+    assert_eq!(profile.reduction_matrices(), profile.reduction_matrix);
+    let data = write_dng(&decoded, |_| {})?;
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    assert!(tiff.root_ifd().get_entry(DngTag::ReductionMatrix1).is_some());
+    assert!(tiff.root_ifd().get_entry(DngTag::ReductionMatrix2).is_some());
+    Ok(())
+  }
+
+  #[test]
+  fn no_reduction_matrix_for_three_color_planes() -> TestResult {
+    use crate::formats::tiff::reader::TiffReader;
+    use crate::imgop::xyz::{Illuminant, XYZ_TO_SRGB_D65};
+
+    let mut rawimage = synthetic_rawimage();
+    let mut profile = CameraProfile::default();
+    profile.calibration_illuminant[0] = Some(Illuminant::D65);
+    profile.color_matrix[0] = Some(XYZ_TO_SRGB_D65.as_flattened().to_vec());
+    // Not allowed for three color planes
+    profile.reduction_matrix[0] = Some(vec![0.25; 9]);
+    rawimage.camera_profiles = vec![profile];
+    let data = write_dng(&rawimage, |_| {})?;
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    assert!(tiff.root_ifd().get_entry(DngTag::ColorMatrix1).is_some());
+    assert!(tiff.root_ifd().get_entry(DngTag::ReductionMatrix1).is_none());
+    let decoded = decode_dng(&data)?;
+    assert!(decoded.camera_profiles[0].reduction_matrix.iter().all(Option::is_none));
+    Ok(())
+  }
+
+  #[test]
+  fn monochrome_lossy_conversion() -> TestResult {
+    use crate::dng::convert::{ConvertParams, convert_raw_source};
+
+    let mut rawimage = synthetic_rawimage();
+    rawimage.photometric = RawPhotometricInterpretation::BlackIsZero;
+    let black = [64_u32, 80, 96, 112];
+    rawimage.blacklevel = BlackLevel::new(&black, 2, 2, 1);
+    let source = RawSource::new_from_slice(&write_dng(&rawimage, |_| {})?);
+    let params = ConvertParams::default()
+      .with_compression(DngCompression::Lossy)
+      .with_embedded(false)
+      .with_preview(false)
+      .with_thumbnail(false);
+    let mut output = Cursor::new(Vec::new());
+    convert_raw_source(&source, &mut output, "mono.dng", &params)?;
+
+    // Lossy JPEG requires LinearRaw, a single plane is monochrome
+    let mut decoded = decode_dng(output.get_ref())?;
+    assert!(matches!(decoded.photometric, RawPhotometricInterpretation::LinearRaw));
+    assert_eq!(decoded.cpp, 1);
+    assert!(decoded.camera_profiles.is_empty());
+    decoded.apply_scaling()?;
+    let expected = synthetic_pixels().into_iter().enumerate().map(|(i, p)| {
+      let black = black[(i / 16 % 2) * 2 + i % 2] as f32;
+      ((p as f32 - black) / (4095.0 - black)).max(0.0)
+    });
+    for (i, (d, e)) in decoded.data.as_f32().iter().zip(expected).enumerate() {
+      assert!((d - e).abs() < 0.005, "sample {}: decoded {}, expected {}", i, d, e);
+    }
+    Ok(())
+  }
+
   #[test]
   fn integer_whitelevel_defaults_to_bits() -> TestResult {
     let data = write_dng(&synthetic_rawimage(), |ifd| ifd.remove_tag(TiffCommonTag::WhiteLevel))?;
@@ -1001,6 +1505,106 @@ mod tests {
     use crate::decoders::{Decoder, WellKnownIFD};
 
     Ok(dng_decoder(data)?.ifd(WellKnownIFD::Raw)?.ok_or("raw IFD not found")?)
+  }
+
+  /// Synthetic image with an ActiveArea at an odd offset, a 2x2 pattern of
+  /// black levels and differences of the columns and rows
+  fn blacklevel_rawimage() -> RawImage {
+    use crate::formats::tiff::SRational;
+    use crate::imgop::{Dim2, Point, Rect};
+
+    let mut rawimage = synthetic_rawimage();
+    let active_area = Rect::new(Point::new(3, 1), Dim2::new(11, 13));
+    rawimage.active_area = Some(active_area);
+    let deltas = |count: usize| (0..count).map(|i| SRational::new(i as i32 % 5 - 2, 2)).collect();
+    rawimage.blacklevel = BlackLevel::new(&[10_u32, 20, 30, 40], 2, 2, 1).with_deltas(deltas(11), deltas(13));
+    rawimage
+  }
+
+  /// Write `rawimage` uncompressed as DNG with its ActiveArea
+  fn write_dng_with_active_area(rawimage: &RawImage) -> TestResult<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      rawimage,
+      CropMode::ActiveArea,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  #[test]
+  fn blacklevel_pattern_and_deltas_round_trip() -> TestResult {
+    let rawimage = blacklevel_rawimage();
+    let data = write_dng_with_active_area(&rawimage)?;
+    // The DNG stores the pattern relative to the ActiveArea at (3, 1)
+    let raw = raw_ifd(&data)?;
+    let levels: Vec<u32> = (0..4)
+      .map(|i| raw.get_entry(TiffCommonTag::BlackLevels).map_or(0, |e| e.force_u32(i)))
+      .collect();
+    assert_eq!(levels, [40, 30, 20, 10]);
+    assert_eq!(raw.get_entry(DngTag::BlackLevelDeltaH).map(|e| e.count()), Some(11));
+    assert_eq!(raw.get_entry(DngTag::BlackLevelDeltaV).map(|e| e.count()), Some(13));
+
+    let decoded = decode_dng(&data)?;
+    assert_eq!(decoded.active_area, rawimage.active_area);
+    assert_eq!(decoded.blacklevel, rawimage.blacklevel);
+    // The same linear values
+    let (mut expected, mut decoded) = (rawimage, decoded);
+    expected.apply_scaling()?;
+    decoded.apply_scaling()?;
+    assert_eq!(decoded.data.as_f32(), expected.data.as_f32());
+    Ok(())
+  }
+
+  #[test]
+  fn cfa_pattern_round_trip_with_active_area() -> TestResult {
+    use crate::imgop::{Dim2, Point, Rect};
+
+    // X-Trans pattern and an ActiveArea that starts at its position (2, 1),
+    // where the rotation to the ActiveArea isn't its own inverse
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new("GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG");
+    camera.clean_make = "DNGLab".into();
+    camera.clean_model = "Synthetic".into();
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    let mut rawimage = RawImage::new(
+      camera,
+      PixU16::new_with((0..24 * 24).map(|i| (i % 4096) as u16).collect(), 24, 24),
+      1,
+      [1.0, 1.0, 1.0, f32::NAN],
+      photometric.clone(),
+      Some(BlackLevel::new(&[0_u32], 1, 1, 1)),
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
+    );
+    rawimage.active_area = Some(Rect::new(Point::new(2, 1), Dim2::new(18, 18)));
+    let decoded = decode_dng(&write_dng_with_active_area(&rawimage)?)?;
+    assert_eq!(decoded.photometric, photometric);
+    Ok(())
+  }
+
+  #[test]
+  fn blacklevel_deltas_must_match_the_active_area() -> TestResult {
+    use crate::formats::tiff::SRational;
+
+    // Differences with a wrong count are ignored
+    let data = write_dng(&synthetic_rawimage(), |ifd| {
+      ifd.add_tag(DngTag::BlackLevelDeltaH, &[SRational::new(1, 1); 3][..]);
+    })?;
+    assert!(decode_dng(&data)?.blacklevel.delta_h.is_empty());
+    // A BlackLevel that doesn't match BlackLevelRepeatDim is an error
+    let data = write_dng(&synthetic_rawimage(), |ifd| {
+      ifd.add_tag(DngTag::BlackLevelRepeatDim, [3_u16, 1]);
+    })?;
+    assert!(decode_dng(&data).is_err());
+    Ok(())
   }
 
   #[test]
@@ -1049,6 +1653,24 @@ mod tests {
     let raw = convert(DngVersion::V1_2)?;
     assert_eq!(value(&raw, DngTag::OpcodeList1), None);
     assert_eq!(value(&raw, DngTag::OpcodeList2), value(&source, DngTag::OpcodeList2));
+    Ok(())
+  }
+
+  #[test]
+  fn convert_copies_cfa_tags_only_for_cfa_data() -> TestResult {
+    use crate::dng::convert::ConvertParams;
+
+    let data = write_dng(&synthetic_rawimage(), |ifd| ifd.add_tag(DngTag::BayerGreenSplit, 500_u32))?;
+    let value = |ifd: &crate::formats::tiff::IFD| ifd.get_entry(DngTag::BayerGreenSplit).map(|entry| entry.value.clone());
+    let source = raw_ifd(&data)?;
+    assert!(value(&source).is_some());
+
+    let raw = convert_to_raw_ifd(&data, ConvertParams::default())?;
+    assert_eq!(value(&raw), value(&source));
+
+    // Lossy JPEG compression requires demosaiced image data
+    let raw = convert_to_raw_ifd(&data, ConvertParams::default().with_compression(DngCompression::Lossy))?;
+    assert_eq!(value(&raw), None);
     Ok(())
   }
 
@@ -1173,6 +1795,356 @@ mod tests {
     }
     decoded.apply_scaling()?;
     assert_eq!(decoded.linearization_table, None);
+    Ok(())
+  }
+
+  /// Write `rawimage` uncompressed as DNG with the maximum DNGBackwardVersion `max_backward`
+  fn write_dng_max_backward(rawimage: &RawImage, max_backward: DngVersionNumber) -> TestResult<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, max_backward)?;
+    dng.load_base_tags(rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  /// Camera profile with three slots and all other values set, the values are exact in DNG rationals
+  fn full_camera_profile(name: &str) -> CameraProfile {
+    use crate::imgop::xyz::Illuminant;
+
+    let matrix = |f: f32| (0..9).map(|i| (i as f32 - 4.0) * 0.25 * f).collect::<Vec<f32>>();
+    let mut profile = CameraProfile {
+      name: Some(name.into()),
+      calibration_signature: Some("com.dnglab.test".into()),
+      copyright: Some("Copyright © DNGLab".into()),
+      embed_policy: Some(1),
+      group_name: Some("Group".into()),
+      hue_sat_map_dims: Some([2, 2, 1]),
+      hue_sat_map_encoding: Some(1),
+      look_table_dims: Some([2, 1, 2]),
+      look_table_data: Some((0..12).map(|i| i as f32 / 8.0).collect()),
+      look_table_encoding: Some(0),
+      tone_curve: Some(vec![0.0, 0.0, 0.5, 0.25, 1.0, 1.0]),
+      baseline_exposure_offset: Some(-0.5),
+      default_black_render: Some(1),
+      dynamic_range: Some(ProfileDynamicRange {
+        version: 1,
+        dynamic_range: 1,
+        hint_max_output_value: 4.0,
+      }),
+      rgb_tables: Some(RgbTables {
+        composite_method: 0,
+        tables: vec![RgbTable {
+          semantic_name: None,
+          divisions: 2,
+          gamma_encoding: 1,
+          color_primaries: 0,
+          gamut_extension: 1,
+          data: TableData::U16((0..24).map(|v| v * 2000).collect()),
+        }],
+      }),
+      gain_table_map: Some(GainTableMap {
+        points: [1, 1, 4],
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        input_weights: [0.25, 0.5, 0.25, 0.0, 0.0],
+        gamma: 1.0,
+        gain_min: 1.0,
+        gain_max: 1.0,
+        gains: GainData::F32(vec![1.0, 1.5, 2.0, 2.5]),
+      }),
+      ..Default::default()
+    };
+    for (slot, illuminant) in [Illuminant::A, Illuminant::D65, Illuminant::Other].into_iter().enumerate() {
+      profile.calibration_illuminant[slot] = Some(illuminant);
+      profile.color_matrix[slot] = Some(matrix(slot as f32 + 1.0));
+      profile.forward_matrix[slot] = Some(matrix(0.5));
+      profile.hue_sat_map_data[slot] = Some((0..12).map(|i| i as f32 * 0.5).collect());
+    }
+    profile.illuminant_data[2] = Some(IlluminantData::Spectral {
+      min_lambda: 380.0,
+      lambda_spacing: 10.0,
+      values: vec![0.5, 1.0, 1.5],
+    });
+    profile
+  }
+
+  /// Synthetic image with a primary and two extra camera profiles and calibration data
+  fn synthetic_rawimage_with_profiles() -> RawImage {
+    let mut rawimage = synthetic_rawimage();
+    let mut minimal = CameraProfile {
+      name: Some("Minimal".into()),
+      ..Default::default()
+    };
+    minimal.color_matrix[0] = Some(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    rawimage.camera_profiles = vec![full_camera_profile("Primary"), full_camera_profile("Extra"), minimal];
+    rawimage.camera_calibration = CameraCalibration {
+      matrices: [Some(vec![1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]), None, Some(vec![2.0; 9])],
+      signature: Some("com.dnglab.test".into()),
+    };
+    rawimage.analog_balance = Some(vec![1.0, 0.5, 2.0]);
+    rawimage.as_shot_profile_name = Some("Extra".into());
+    rawimage
+  }
+
+  /// ProfileGainTableMap of the raw IFD is written from RawImage
+  #[test]
+  fn gain_table_map_roundtrip() -> TestResult {
+    use crate::camera_profile::{GainData, GainTableMap};
+    use crate::formats::tiff::reader::TiffReader;
+
+    let mut rawimage = synthetic_rawimage();
+    let map = GainTableMap {
+      points: [2, 3, 2],
+      spacing: [1.0, 0.5],
+      origin: [0.0, 0.0],
+      input_weights: [0.25, 0.5, 0.25, 0.0, 0.0],
+      gamma: 1.0,
+      gain_min: 1.0,
+      gain_max: 1.0,
+      gains: GainData::F32((0..12).map(|i| 1.0 + i as f32 / 8.0).collect()),
+    };
+    rawimage.gain_table_map = Some(map.clone());
+    let data = write_dng(&rawimage, |_| {})?;
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    let raw_ifd = tiff.find_ifds_with_tag(TiffCommonTag::CFAPattern)[0];
+    assert!(raw_ifd.get_entry(DngTag::ProfileGainTableMap).is_some());
+    assert_eq!(decode_dng(&data)?.gain_table_map, Some(map));
+    Ok(())
+  }
+
+  #[test]
+  fn camera_profiles_roundtrip() -> TestResult {
+    use crate::formats::tiff::reader::TiffReader;
+
+    let rawimage = synthetic_rawimage_with_profiles();
+    let data = write_dng(&rawimage, |_| {})?;
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    assert_eq!(tiff.root_ifd().get_entry(DngTag::ExtraCameraProfiles).map(|entry| entry.count()), Some(2));
+
+    let decoded = decode_dng(&data)?;
+    assert_eq!(decoded.camera_profiles, rawimage.camera_profiles);
+    assert_eq!(decoded.camera_calibration, rawimage.camera_calibration);
+    assert_eq!(decoded.analog_balance, rawimage.analog_balance);
+    assert_eq!(decoded.as_shot_profile_name.as_deref(), Some("Extra"));
+    assert_eq!(decoded.as_shot_camera_profile_index(), Some(1));
+    Ok(())
+  }
+
+  #[test]
+  fn camera_profiles_survive_dng_conversion() -> TestResult {
+    use crate::dng::convert::{ConvertParams, convert_raw_source};
+
+    let rawimage = synthetic_rawimage_with_profiles();
+    let source = RawSource::new_from_slice(&write_dng(&rawimage, |_| {})?);
+    let params = ConvertParams::default().with_embedded(false).with_preview(false).with_thumbnail(false);
+    let mut output = Cursor::new(Vec::new());
+    convert_raw_source(&source, &mut output, "profiles.dng", &params)?;
+
+    let decoded = decode_dng(output.get_ref())?;
+    assert_eq!(decoded.camera_profiles, rawimage.camera_profiles);
+    assert_eq!(decoded.camera_calibration, rawimage.camera_calibration);
+    assert_eq!(decoded.analog_balance, rawimage.analog_balance);
+    assert_eq!(decoded.as_shot_profile_name, rawimage.as_shot_profile_name);
+    Ok(())
+  }
+
+  #[test]
+  fn custom_illuminant_requires_dng_1_6_reader() -> TestResult {
+    use crate::dng::DNG_VERSION_V1_6;
+    use crate::imgop::xyz::Illuminant;
+
+    let mut rawimage = synthetic_rawimage();
+    let mut profile = CameraProfile::default();
+    profile.calibration_illuminant[0] = Some(Illuminant::Other);
+    profile.illuminant_data[0] = Some(IlluminantData::Xy { x: 0.3127, y: 0.329 });
+    profile.color_matrix[0] = Some(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    rawimage.camera_profiles = vec![profile.clone()];
+
+    let data = write_dng_max_backward(&rawimage, DNG_VERSION_V1_6)?;
+    assert_eq!(dng_decoder(&data)?.dng_backward_version(), Some(DNG_VERSION_V1_6));
+    let decoded = decode_dng(&data)?;
+    assert_eq!(decoded.camera_profiles, vec![profile]);
+    // The custom illuminant is not treated as D65
+    assert_eq!(decoded.best_color_matrix().map(|(illuminant, _)| illuminant), Some(Illuminant::Other));
+
+    // Readers before DNG 1.6 get the nearest standard illuminant
+    let data = write_dng_max_backward(&rawimage, DNG_VERSION_V1_4)?;
+    assert!(dng_decoder(&data)?.dng_backward_version() < Some(DNG_VERSION_V1_6));
+    let decoded = decode_dng(&data)?;
+    assert_eq!(decoded.camera_profiles[0].illuminant(0), Illuminant::D65);
+    assert_eq!(decoded.camera_profiles[0].illuminant_data[0], None);
+    Ok(())
+  }
+
+  #[test]
+  fn missing_calibration_illuminant_is_unknown() -> TestResult {
+    use crate::imgop::xyz::Illuminant;
+
+    let mut rawimage = synthetic_rawimage();
+    let mut profile = CameraProfile::default();
+    profile.color_matrix[0] = Some(vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    rawimage.camera_profiles = vec![profile];
+    let decoded = decode_dng(&write_dng(&rawimage, |_| {})?)?;
+    // The only matrix is used as it is
+    assert_eq!(decoded.best_color_matrix().map(|(illuminant, _)| illuminant), Some(Illuminant::Unknown));
+    Ok(())
+  }
+
+  /// 8-bit transparency mask of the synthetic image
+  fn transparency_mask() -> MaskImage {
+    MaskImage::new(16, 16, 8, RawImageData::Integer((0..256).map(|i| (i * 7 % 256) as u16).collect()))
+  }
+
+  /// 16-bit semantic mask of half resolution and a cropped float mask
+  fn semantic_masks() -> Vec<SemanticMask> {
+    vec![
+      SemanticMask {
+        name: "sky".into(),
+        instance_id: None,
+        sub_area: None,
+        image: MaskImage::new(8, 8, 16, RawImageData::Integer((0..64).map(|i| i * 1000).collect())),
+      },
+      SemanticMask {
+        name: "skin".into(),
+        instance_id: Some("person_a".into()),
+        sub_area: Some([2, 3, 8, 8]),
+        image: MaskImage::new(4, 2, 32, RawImageData::Float(vec![0.0, 0.25, 0.5, 1.0, 1.0, 0.5, 0.25, 0.0])),
+      },
+    ]
+  }
+
+  fn masked_rawimage() -> RawImage {
+    let mut rawimage = synthetic_rawimage();
+    rawimage.transparency_mask = Some(transparency_mask());
+    rawimage.semantic_masks = semantic_masks();
+    rawimage
+  }
+
+  /// Write `rawimage` uncompressed with DNGVersion `version` and the maximum DNGBackwardVersion `max_backward_version`
+  fn write_dng_versions(rawimage: &RawImage, version: DngVersionNumber, max_backward_version: DngVersionNumber) -> TestResult<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new_with_version(&mut buf, version, max_backward_version)?;
+    dng.load_base_tags(rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  #[test]
+  fn masks_roundtrip() -> TestResult {
+    let rawimage = masked_rawimage();
+    for compression in [DngCompression::Uncompressed, DngCompression::Lossless] {
+      let decoded = decode_dng(&write_dng_with(&rawimage, compression, |_| {})?)?;
+      assert_eq!(decoded.transparency_mask, rawimage.transparency_mask, "{:?}", compression);
+      assert_eq!(decoded.semantic_masks, rawimage.semantic_masks, "{:?}", compression);
+    }
+    // Masks are image data, a dummy decode skips them
+    let data = write_dng(&rawimage, |_| {})?;
+    let source = RawSource::new_from_slice(&data);
+    let dummy = crate::get_decoder(&source)?.raw_image(&source, &RawDecodeParams::default(), true)?;
+    assert!(dummy.transparency_mask.is_none() && dummy.semantic_masks.is_empty());
+    Ok(())
+  }
+
+  #[test]
+  fn masks_and_dng_versions() -> TestResult {
+    // A transparency mask requires DNGBackwardVersion 1.4, semantic masks are optional to read
+    let backward_version =
+      |rawimage: &RawImage| -> TestResult<Option<DngVersionNumber>> { Ok(dng_decoder(&write_dng(rawimage, |_| {})?)?.dng_backward_version()) };
+    let mut rawimage = synthetic_rawimage();
+    let without_masks = backward_version(&rawimage)?;
+    assert!(without_masks < Some(DNG_VERSION_V1_4));
+    rawimage.semantic_masks = semantic_masks();
+    assert_eq!(backward_version(&rawimage)?, without_masks);
+    rawimage.transparency_mask = Some(transparency_mask());
+    assert_eq!(backward_version(&rawimage)?, Some(DNG_VERSION_V1_4));
+
+    // Masks that the versions don't allow are not written
+    let rawimage = masked_rawimage();
+    let decoded = decode_dng(&write_dng_versions(&rawimage, DNG_VERSION_V1_7_1, DNG_VERSION_V1_1)?)?;
+    assert!(decoded.transparency_mask.is_none());
+    assert_eq!(decoded.semantic_masks, rawimage.semantic_masks);
+    let decoded = decode_dng(&write_dng_versions(&rawimage, DNG_VERSION_V1_4, DNG_VERSION_V1_4)?)?;
+    assert_eq!(decoded.transparency_mask, rawimage.transparency_mask);
+    assert!(decoded.semantic_masks.is_empty());
+    Ok(())
+  }
+
+  /// DNG of the synthetic image with an extra IFD of NewSubFileType `subtype`
+  /// holding `mask`, `modify` can change the extra IFD
+  fn write_dng_with_mask(
+    subtype: u32,
+    mask: &MaskImage,
+    photometric: PhotometricInterpretation,
+    modify: impl FnOnce(&mut DirectoryWriter),
+  ) -> TestResult<Vec<u8>> {
+    let rawimage = synthetic_rawimage();
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(&rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      &rawimage,
+      CropMode::None,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    let mut frame = dng.subframe(subtype);
+    frame.mask_image(mask, photometric)?;
+    modify(frame.ifd_mut());
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  #[test]
+  fn invalid_masks_are_ignored() -> TestResult {
+    let transparency = |mask: &MaskImage, photometric| -> TestResult<Option<MaskImage>> {
+      Ok(decode_dng(&write_dng_with_mask(4, mask, photometric, |_| {})?)?.transparency_mask)
+    };
+    let mask = transparency_mask();
+    assert_eq!(transparency(&mask, PhotometricInterpretation::TransparencyMask)?, Some(mask.clone()));
+    // Wrong PhotometricInterpretation
+    assert_eq!(transparency(&mask, PhotometricInterpretation::BlackIsZero)?, None);
+    // Not the size of the raw image
+    let small = MaskImage::new(8, 16, 8, RawImageData::Integer(vec![255; 8 * 16]));
+    assert_eq!(transparency(&small, PhotometricInterpretation::TransparencyMask)?, None);
+
+    let semantic = |modify: &dyn Fn(&mut DirectoryWriter)| -> TestResult<Vec<SemanticMask>> {
+      let image = MaskImage::new(4, 2, 8, RawImageData::Integer(vec![0, 64, 128, 255, 255, 128, 64, 0]));
+      Ok(decode_dng(&write_dng_with_mask(0x10004, &image, PhotometricInterpretation::PhotometricMask, modify)?)?.semantic_masks)
+    };
+    // SemanticName is required
+    assert!(semantic(&|_| {})?.is_empty());
+    let masks = semantic(&|ifd| ifd.add_tag(DngTag::SemanticName, "sky"))?;
+    assert_eq!((masks.len(), masks[0].name.as_str(), masks[0].sub_area), (1, "sky", None));
+    // A MaskSubArea that the mask exceeds is ignored, the mask is kept
+    for (area, valid) in [([2, 3, 8, 8], true), ([7, 3, 8, 8], false), ([2, 5, 8, 8], false)] {
+      let masks = semantic(&|ifd| {
+        ifd.add_tag(DngTag::SemanticName, "sky");
+        ifd.add_tag(DngTag::MaskSubArea, &area[..]);
+      })?;
+      assert_eq!(masks[0].sub_area, valid.then_some(area), "{:?}", area);
+    }
     Ok(())
   }
 }

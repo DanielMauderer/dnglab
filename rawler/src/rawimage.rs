@@ -8,24 +8,32 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::camera_profile::{CalibrationSlot, CameraCalibration, CameraProfile, D65_PREFERENCE, GainTableMap, RgbTables};
 use crate::cfa::PlaneColor;
 use crate::dng::opcodes::{OpcodeList, OpcodeSelector, OpcodeStage};
-use crate::imgop::raw::{apply_linearization_table, correct_blacklevel, correct_blacklevel_cfa};
+use crate::imgop::blacklevel::{rescale, rescale_in_place};
+use crate::imgop::raw::apply_linearization_table;
 use crate::imgop::sensor::SensorType;
 use crate::imgop::{convert_from_f32_scaled_u16, convert_to_f32_unscaled};
-use crate::pixarray::SubPixel;
+use crate::mask::{MaskImage, SemanticMask};
 use crate::{
   CFA,
   decoders::*,
-  formats::tiff::{Rational, Value},
+  formats::tiff::Value,
   imgop::{
     Dim2, Point, Rect,
+    matrix::FlatMatrix,
     raw::{ColorMatrix, DevelopParams},
-    xyz::{FlatColorMatrix, Illuminant},
+    xyz::Illuminant,
   },
-  pixarray::PixU16,
+  pixarray::{ImageView, ImageViewMut, PixU16},
   tags::TiffTag,
 };
+
+pub use crate::imgop::blacklevel::BlackLevel;
+
+/// Prefix of an AsShotProfileName that selects a profile group
+const PROFILE_GROUP_PREFIX: &str = "Group: ";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WhiteLevel(pub Vec<u32>);
@@ -58,107 +66,6 @@ impl WhiteLevel {
       [self.0[0] as f32, self.0[1] as f32, self.0[2] as f32, self.0[3] as f32]
     } else {
       [self.0[0] as f32, self.0[0] as f32, self.0[0] as f32, self.0[0] as f32]
-    }
-  }
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct BlackLevel {
-  pub levels: Vec<Rational>,
-  pub cpp: usize,
-  pub width: usize,
-  pub height: usize,
-}
-
-impl Default for BlackLevel {
-  fn default() -> Self {
-    Self {
-      levels: [Rational::from(0_u32)].into(),
-      width: 1,
-      height: 1,
-      cpp: 1,
-    }
-  }
-}
-
-impl std::fmt::Debug for BlackLevel {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let levels: Vec<f32> = self.levels.iter().map(|x| x.as_f32()).collect();
-    f.write_fmt(format_args!("RepeatDim: {}:{}, cpp: {}, {:?}", self.height, self.width, self.cpp, levels))
-  }
-}
-
-impl BlackLevel {
-  pub fn new<T>(levels: &[T], width: usize, height: usize, cpp: usize) -> Self
-  where
-    T: Copy + Into<Rational>,
-  {
-    assert_eq!(levels.len(), width * height * cpp);
-    Self {
-      levels: levels.iter().map(|x| (*x).into()).collect(),
-      width,
-      height,
-      cpp,
-    }
-  }
-
-  pub fn zero(width: usize, height: usize, cpp: usize) -> Self {
-    if width == 0 || height == 0 || cpp == 0 {
-      panic!(
-        "Blacklevel::zero() must not be called with zero value arguments: width: {}, height: {}, cpp: {}",
-        width, height, cpp
-      );
-    }
-    Self {
-      levels: vec![0_u16; cpp * width * height].iter().map(|x| Rational::from(*x)).collect(),
-      width,
-      height,
-      cpp,
-    }
-  }
-
-  pub fn as_vec(&self) -> Vec<f32> {
-    self.levels.iter().map(Rational::as_f32).collect_vec()
-  }
-
-  pub fn as_bayer_array(&self) -> [f32; 4] {
-    if self.levels.len() == 4 {
-      [
-        self.levels[0].as_f32(),
-        self.levels[1].as_f32(),
-        self.levels[2].as_f32(),
-        self.levels[3].as_f32(),
-      ]
-    } else {
-      [
-        self.levels[0].as_f32(),
-        self.levels[0].as_f32(),
-        self.levels[0].as_f32(),
-        self.levels[0].as_f32(),
-      ]
-    }
-  }
-
-  pub fn sample_count(&self) -> usize {
-    self.cpp * self.width * self.height
-  }
-
-  // TODO: write test
-  pub fn shift(&self, x: usize, y: usize) -> Self {
-    if self.sample_count() == 1 {
-      self.clone()
-    } else {
-      let mut trans = self.clone();
-      let (w, h, cpp) = (trans.width, trans.height, trans.cpp);
-      for yn in 0..h {
-        for xn in 0..w {
-          let ys = (yn + y) % h;
-          let xs = (xn + x) % w;
-          trans.levels[yn * w * cpp + xn * cpp..yn * w * cpp + xn * cpp + cpp]
-            .copy_from_slice(&self.levels[ys * w * cpp + xs * cpp..ys * w * cpp + xs * cpp + cpp]);
-        }
-      }
-      trans
     }
   }
 }
@@ -225,8 +132,6 @@ pub struct RawImage {
   pub whitelevel: WhiteLevel,
   /// image blacklevels in RGBE order
   pub blacklevel: BlackLevel,
-  /// matrix to convert XYZ to camera RGBE
-  pub xyz_to_cam: [[f32; 3]; 4], // TODO: deprecated, use color_matrix
   /// Photometric interpretation
   pub photometric: RawPhotometricInterpretation,
   /// how much to crop the image to get all the usable (non-black) area
@@ -245,7 +150,16 @@ pub struct RawImage {
   /// The image data was scaled from 16 bit integer samples to floats by `apply_scaling()`
   pub scaled_from_integer: bool,
 
-  pub color_matrix: HashMap<Illuminant, FlatColorMatrix>,
+  /// Camera profiles, the first one is the primary profile (IFD 0 of a DNG)
+  pub camera_profiles: Vec<CameraProfile>,
+  /// Calibration of the individual camera, see [`CameraCalibration::applies_to`]
+  pub camera_calibration: CameraCalibration,
+  /// DNG AnalogBalance, one gain for each color plane
+  pub analog_balance: Option<Vec<f32>>,
+  /// DNG AsShotProfileName, selects the default camera profile
+  pub as_shot_profile_name: Option<String>,
+  /// DNG ProfileGainTableMap of the raw IFD, used by profiles without ProfileGainTableMap2
+  pub gain_table_map: Option<GainTableMap>,
 
   pub dng_tags: HashMap<u16, Value>,
 
@@ -263,12 +177,17 @@ pub struct RawImage {
 
   /// DNG BaselineExposure in EV, applied by the develop pipeline.
   pub baseline_exposure: Option<f32>,
-  /// DNG BaselineExposureOffset in EV, added to BaselineExposure by the develop pipeline.
-  pub baseline_exposure_offset: Option<f32>,
+
+  /// DNG transparency mask (NewSubFileType 4), it has the size of the image
+  /// data and is cropped with it
+  pub transparency_mask: Option<MaskImage>,
+  /// DNG semantic masks (NewSubFileType 65540), they cover the field of view
+  /// of the ActiveArea
+  pub semantic_masks: Vec<SemanticMask>,
 }
 
 /// The actual image data, after decoding
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RawImageData {
   /// The most usual u16 output of almost all formats
   Integer(Vec<u16>),
@@ -291,48 +210,48 @@ impl RawImageData {
   }
 }
 
-impl RawImage {
-  pub fn calc_black_levels<T>(cfa: &CFA, blackareas: &[Rect], width: usize, _height: usize, image: &[T]) -> Option<BlackLevel>
-  where
-    T: SubPixel,
-  {
-    let x = cfa.width * cfa.height;
-    if x == 0 {
-      return None;
-    }
-    assert!(!image.is_empty());
-
-    #[derive(Clone, Copy)]
-    struct Sample {
-      avg: f32,
-      count: usize,
-    }
-
-    if !blackareas.is_empty() {
-      let mut samples = vec![Sample { avg: 0.0, count: 0 }; x];
-
-      for area in blackareas {
-        for row in area.p.y..area.p.y + area.d.h {
-          for col in area.p.x..area.p.x + area.d.w {
-            //let color = cfa.color_at(row, col);
-            let color = (row % cfa.height) * cfa.width + (col % cfa.width);
-            samples[color].avg += image[row * width + col].as_f32();
-            samples[color].count += 1;
-          }
-        }
+/// Masked areas of the camera definition (`blackareah` and `blackareav`) for
+/// an image of `dim` pixels
+///
+/// A horizontal area covers rows across the columns of the ActiveArea, a
+/// vertical area covers columns across its rows. Without an ActiveArea, they
+/// span the whole image. Areas that are empty or exceed the image are dropped.
+fn camera_masked_areas(cam: &Camera, dim: Dim2, active_area: Option<Rect>) -> Vec<Rect> {
+  let base = active_area.unwrap_or_else(|| Rect::new(Point::zero(), dim));
+  // First value is the start, second the length
+  let horizontal = cam
+    .blackareah
+    .map(|(start, len)| Rect::new(Point::new(base.p.x, start), Dim2::new(base.d.w, len)));
+  let vertical = cam
+    .blackareav
+    .map(|(start, len)| Rect::new(Point::new(start, base.p.y), Dim2::new(len, base.d.h)));
+  horizontal
+    .into_iter()
+    .chain(vertical)
+    .filter(|area| {
+      let valid = !area.is_empty() && area.p.x + area.d.w <= dim.w && area.p.y + area.d.h <= dim.h;
+      if !valid {
+        log::warn!(
+          "Camera {} {}: masked area {:?} is empty or exceeds the image of {}x{} pixels, ignoring it",
+          cam.clean_make,
+          cam.clean_model,
+          area,
+          dim.w,
+          dim.h
+        );
       }
+      valid
+    })
+    .collect()
+}
 
-      let blacklevels: Vec<f32> = samples.into_iter().map(|s| s.avg / s.count as f32).collect();
+/// Size of the pattern of black levels measured in the masked areas: the CFA
+/// pattern or a single pixel
+fn masked_area_pattern(cam: &Camera) -> (usize, usize) {
+  if cam.cfa.is_valid() { (cam.cfa.width, cam.cfa.height) } else { (1, 1) }
+}
 
-      debug!("Calculated blacklevels: {:?}", blacklevels);
-      // TODO: support other then RGGB levels
-      assert_eq!(cfa.width * cfa.height, 4);
-      Some(BlackLevel::new(&[blacklevels[0], blacklevels[1], blacklevels[2], blacklevels[3]], 2, 2, 1))
-    } else {
-      None
-    }
-  }
-
+impl RawImage {
   #[doc(hidden)]
   pub fn new(
     cam: Camera,
@@ -346,42 +265,22 @@ impl RawImage {
   ) -> RawImage {
     assert_eq!(image.width % cpp, 0);
     assert_eq!(dummy, !image.is_initialized());
-    let sample_width = image.width;
     let pixel_width = image.width / cpp;
-
-    let mut blackareas: Vec<Rect> = Vec::new();
 
     let active_area = cam.active_area.map(|area| Rect::new_with_borders(Dim2::new(pixel_width, image.height), &area));
 
-    let blackarea_base = active_area.unwrap_or_else(|| Rect::new(Point::zero(), Dim2::new(sample_width, image.height)));
-
-    // For now, we only use masked areas when cpp is 1. For color images (RGB)
-    // like Canon SRAW, we ignore it (it isn't provided anyway).
-    if cpp == 1 {
-      // Build black areas
-      // First value (.0) is start and (.1) is length!
-      if let Some(ah) = cam.blackareah {
-        blackareas.push(Rect::new_with_points(
-          Point::new(blackarea_base.p.x, ah.0),
-          Point::new(blackarea_base.p.x + blackarea_base.d.w, ah.0 + ah.1),
-        ));
-      }
-      if let Some(av) = cam.blackareav {
-        blackareas.push(Rect::new_with_points(
-          Point::new(av.0, blackarea_base.p.y),
-          Point::new(av.0 + av.1, blackarea_base.p.y + blackarea_base.d.h),
-        ));
-      }
-    }
+    let blackareas = camera_masked_areas(&cam, Dim2::new(pixel_width, image.height), active_area);
 
     let blacklevel = cam
       .make_blacklevel(cpp)
-      .or_else(|| if cam.find_hint("invalid_blacklevel") { None } else { blacklevel })
+      .or(blacklevel)
       .or_else(|| {
         if dummy {
           Some(BlackLevel::default())
         } else {
-          Self::calc_black_levels::<u16>(&cam.cfa, &blackareas, image.width, image.height, image.pixels())
+          let (pattern_width, pattern_height) = masked_area_pattern(&cam);
+          let view = ImageView::new(image.pixels(), pixel_width, image.height, cpp);
+          BlackLevel::from_masked_areas(view, &blackareas, pattern_width, pattern_height)
         }
       })
       .unwrap_or_else(|| BlackLevel::zero(1, 1, cpp));
@@ -407,13 +306,16 @@ impl RawImage {
       data: RawImageData::Integer(image.into_inner()),
       blacklevel,
       whitelevel,
-      xyz_to_cam: cam.xyz_to_cam,
       photometric,
       active_area,
       crop_area,
       blackareas,
       orientation: Orientation::Normal, //cam.orientation, // TODO fixme
-      color_matrix: cam.color_matrix,
+      camera_profiles: CameraProfile::from_catalog(&cam.color_matrix, &cam.reduction_matrix).into_iter().collect(),
+      camera_calibration: CameraCalibration::default(),
+      analog_balance: None,
+      as_shot_profile_name: None,
+      gain_table_map: None,
       dng_tags: HashMap::new(),
       fuji_rotation_width: None,
       scaled_from_integer: false,
@@ -422,7 +324,8 @@ impl RawImage {
       dng_opcodes_3: None,
       linearization_table: None,
       baseline_exposure: None,
-      baseline_exposure_offset: None,
+      transparency_mask: None,
+      semantic_masks: Vec::new(),
     }
   }
 
@@ -443,41 +346,25 @@ impl RawImage {
     //assert_eq!(dummy, !image.is_initialized());
     let pixel_width = sample_width / cpp;
 
-    let mut blackareas: Vec<Rect> = Vec::new();
-
     let active_area = cam.active_area.map(|area| Rect::new_with_borders(Dim2::new(pixel_width, height), &area));
 
-    let blackarea_base = active_area.unwrap_or_else(|| Rect::new(Point::zero(), Dim2::new(sample_width, height)));
-
-    // For now, we only use masked areas when cpp is 1. For color images (RGB)
-    // like Canon SRAW, we ignore it (it isn't provided anyway).
-    if cpp == 1 {
-      // Build black areas
-      // First value (.0) is start and (.1) is length!
-      if let Some(ah) = cam.blackareah {
-        blackareas.push(Rect::new_with_points(
-          Point::new(blackarea_base.p.x, ah.0),
-          Point::new(blackarea_base.p.x + blackarea_base.d.w, ah.0 + ah.1),
-        ));
-      }
-      if let Some(av) = cam.blackareav {
-        blackareas.push(Rect::new_with_points(
-          Point::new(av.0, blackarea_base.p.y),
-          Point::new(av.0 + av.1, blackarea_base.p.y + blackarea_base.d.h),
-        ));
-      }
-    }
+    let blackareas = camera_masked_areas(&cam, Dim2::new(pixel_width, height), active_area);
 
     let blacklevel = cam
       .make_blacklevel(cpp)
-      .or_else(|| if cam.find_hint("invalid_blacklevel") { None } else { blacklevel })
+      .or(blacklevel)
       .or_else(|| {
         if dummy {
           Some(BlackLevel::default())
         } else {
+          // Floating point data isn't measured
           match &image {
-            RawImageData::Integer(pix) => Self::calc_black_levels(&cam.cfa, &blackareas, sample_width, height, pix),
-            RawImageData::Float(pix) => Self::calc_black_levels(&cam.cfa, &blackareas, sample_width, height, pix),
+            _ if blackareas.is_empty() => None,
+            RawImageData::Integer(pix) => {
+              let (pattern_width, pattern_height) = masked_area_pattern(&cam);
+              BlackLevel::from_masked_areas(ImageView::new(pix, pixel_width, height, cpp), &blackareas, pattern_width, pattern_height)
+            }
+            RawImageData::Float(_) => None,
           }
         }
       })
@@ -504,13 +391,16 @@ impl RawImage {
       data: image,
       blacklevel,
       whitelevel,
-      xyz_to_cam: cam.xyz_to_cam,
       photometric,
       active_area,
       crop_area,
       blackareas,
       orientation: Orientation::Normal, //cam.orientation, // TODO fixme
-      color_matrix: cam.color_matrix,
+      camera_profiles: CameraProfile::from_catalog(&cam.color_matrix, &cam.reduction_matrix).into_iter().collect(),
+      camera_calibration: CameraCalibration::default(),
+      analog_balance: None,
+      as_shot_profile_name: None,
+      gain_table_map: None,
       dng_tags: HashMap::new(),
       fuji_rotation_width: None,
       scaled_from_integer: false,
@@ -519,7 +409,8 @@ impl RawImage {
       dng_opcodes_3: None,
       linearization_table: None,
       baseline_exposure: None,
-      baseline_exposure_offset: None,
+      transparency_mask: None,
+      semantic_masks: Vec::new(),
     }
   }
 
@@ -544,7 +435,7 @@ impl RawImage {
   }
 
   /// Apply LinearizationTable, blacklevel and whitelevel scaling, replacing raw
-  /// image data with floating point values in range 0.0 .. 1.0.
+  /// image data with floating point values in range 0.0 .. 1.0, see [`rescale`].
   /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
   pub fn apply_scaling(&mut self) -> crate::Result<()> {
     self.scaled_from_integer = matches!(self.data, RawImageData::Integer(_));
@@ -554,27 +445,40 @@ impl RawImage {
     {
       apply_linearization_table(samples, self.width * self.cpp, &table);
     }
-    let mut pixels = self.data.as_f32();
-    match &self.photometric {
-      RawPhotometricInterpretation::BlackIsZero => todo!(),
-      RawPhotometricInterpretation::Cfa(_) => {
-        correct_blacklevel_cfa(
-          pixels.to_mut(),
-          self.width,
-          self.height,
-          &self.blacklevel.as_bayer_array(),
-          &self.whitelevel.as_bayer_array(),
-        );
-        self.data = RawImageData::Float(pixels.into_owned());
+    let (width, height, cpp) = (self.width, self.height, self.cpp);
+    // Without ActiveArea, the whole image is active
+    let active_area = self.active_area.unwrap_or_else(|| Rect::new(Point::zero(), Dim2::new(width, height)));
+    match &mut self.data {
+      RawImageData::Integer(samples) => {
+        let data = rescale(
+          ImageView::new(samples, width, height, cpp),
+          &self.blacklevel,
+          &self.whitelevel,
+          active_area,
+          None,
+        )?;
+        self.data = RawImageData::Float(data);
       }
-      RawPhotometricInterpretation::LinearRaw => {
-        correct_blacklevel(pixels.to_mut(), &self.blacklevel.as_vec(), &self.whitelevel.as_vec());
-        self.data = RawImageData::Float(pixels.into_owned());
-      }
+      RawImageData::Float(samples) => rescale_in_place(
+        ImageViewMut::new(samples, width, height, cpp),
+        &self.blacklevel,
+        &self.whitelevel,
+        active_area,
+        None,
+      )?,
     }
-    self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));
-    self.whitelevel.0.iter_mut().for_each(|x| *x = 1);
+    self.reset_levels();
     Ok(())
+  }
+
+  /// Black and white levels of image data that is mapped to 0.0 .. 1.0
+  ///
+  /// The masked areas are removed: with the black level subtracted, their
+  /// pixels are no longer useful (DNG spec, MaskedAreas).
+  pub(crate) fn reset_levels(&mut self) {
+    self.blacklevel = BlackLevel::zero(1, 1, self.cpp);
+    self.whitelevel.0.iter_mut().for_each(|x| *x = 1);
+    self.blackareas.clear();
   }
 
   /// DNG opcode list for the given processing stage
@@ -586,10 +490,6 @@ impl RawImage {
     }
   }
 
-  /// Apply the DNG opcode list of the given processing stage to the image data.
-  /// The image data must be in the state the stage requires, e.g. mapped to
-  /// linear reference values for OpcodeList2. The list is consumed, so it is
-  /// not written again into a DNG file.
   /// Remove the DNG opcodes selected by `selectors`, so they are neither applied
   /// nor written into a DNG file. Opcode lists without opcodes left are removed.
   pub fn remove_opcodes(&mut self, selectors: &[OpcodeSelector]) {
@@ -613,26 +513,31 @@ impl RawImage {
     }
   }
 
+  /// Apply the DNG opcode list of the given processing stage to the image data.
+  /// The image data must be in the state the stage requires, e.g. mapped to
+  /// linear reference values for OpcodeList2. The list is consumed, so it is
+  /// not written again into a DNG file.
   pub fn apply_opcode_list(&mut self, stage: OpcodeStage) -> Result<()> {
-    let list = match stage {
-      OpcodeStage::List1 => self.dng_opcodes_1.take(),
-      OpcodeStage::List2 => self.dng_opcodes_2.take(),
-      OpcodeStage::List3 => self.dng_opcodes_3.take(),
-    };
-    match list {
+    match self.take_opcode_list(stage) {
       Some(list) => list.apply(self, stage),
       None => Ok(()),
     }
   }
 
+  /// Remove the DNG opcode list of the given processing stage, to apply it
+  pub fn take_opcode_list(&mut self, stage: OpcodeStage) -> Option<OpcodeList> {
+    match stage {
+      OpcodeStage::List1 => self.dng_opcodes_1.take(),
+      OpcodeStage::List2 => self.dng_opcodes_2.take(),
+      OpcodeStage::List3 => self.dng_opcodes_3.take(),
+    }
+  }
+
   pub fn develop_params(&self) -> Result<DevelopParams> {
     let mut xyz2cam: [[f32; 3]; 4] = [[0.0; 3]; 4];
-    //let color_matrix = self.color_matrix.get(&Illuminant::D65).unwrap(); // TODO fixme
     let color_matrix = self
-      .color_matrix
-      .values()
-      .next()
-      .cloned()
+      .best_color_matrix()
+      .map(|(_, matrix)| matrix.clone())
       .unwrap_or(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]); // TODO: invalid
     assert_eq!(color_matrix.len() % 3, 0); // this is not so nice...
     let components = color_matrix.len() / 3;
@@ -673,120 +578,48 @@ impl RawImage {
     Ok(params)
   }
 
+  /// Crop the transparency mask like the image data to `area`. A mask that
+  /// doesn't match the image data is dropped with a warning.
+  pub fn crop_transparency_mask(&mut self, area: Rect) {
+    if let Some(mask) = &mut self.transparency_mask
+      && let Err(err) = mask.crop(area)
+    {
+      log::warn!("Transparency mask is dropped: {}", err);
+      self.transparency_mask = None;
+    }
+  }
+
+  /// Drop the semantic masks, because the field of view of the ActiveArea is
+  /// changed by `reason`
+  pub fn drop_semantic_masks(&mut self, reason: &str) {
+    if !self.semantic_masks.is_empty() {
+      log::warn!("{} semantic mask(s) are dropped: {}", self.semantic_masks.len(), reason);
+      self.semantic_masks.clear();
+    }
+  }
+
   /// Add a DNG tag override
   pub fn add_dng_tag<T: TiffTag, V: Into<Value>>(&mut self, tag: T, value: V) {
     let tag: u16 = tag.into();
     self.dng_tags.insert(tag, value.into());
   }
 
+  /// Copy of the image with LinearRaw data at stage 3, see
+  /// [`render_linear_raw`](crate::imgop::render::render_linear_raw)
+  ///
+  /// OpcodeList1 and OpcodeList2 are applied, the image data is mapped to
+  /// linear reference values and CFA data is demosaiced, cropped to the
+  /// ActiveArea and not white balanced. OpcodeList3 is kept for the DNG reader.
   pub fn linearize(&self) -> Result<Self> {
-    todo!()
-  }
+    use crate::imgop::render::{ProcessingStep as Step, RenderOptions, render_linear_raw};
 
-  /// Outputs the inverted matrix that converts pixels in the camera colorspace into
-  /// XYZ components.
-  pub fn cam_to_xyz(&self) -> [[f32; 4]; 3] {
-    self.pseudoinverse(self.xyz_to_cam)
-  }
-
-  /// Outputs the inverted matrix that converts pixels in the camera colorspace into
-  /// XYZ components normalized to be easily used to convert to Lab or a RGB output space
-  pub fn cam_to_xyz_normalized(&self) -> [[f32; 4]; 3] {
-    let mut xyz_to_cam = self.xyz_to_cam;
-    // Normalize xyz_to_cam so that xyz_to_cam * (1,1,1) is (1,1,1,1)
-    for i in 0..4 {
-      let mut num = 0.0;
-      for j in 0..3 {
-        num += xyz_to_cam[i][j];
-      }
-      for j in 0..3 {
-        xyz_to_cam[i][j] = if num == 0.0 { 0.0 } else { xyz_to_cam[i][j] / num };
-      }
-    }
-
-    self.pseudoinverse(xyz_to_cam)
-  }
-
-  /// Not all cameras encode a whitebalance so in those cases just using a 6500K neutral one
-  /// is a good compromise
-  pub fn neutralwb(&self) -> [f32; 4] {
-    let rgb_to_xyz = [
-      // sRGB D65
-      [0.412453, 0.357580, 0.180423],
-      [0.212671, 0.715160, 0.072169],
-      [0.019334, 0.119193, 0.950227],
-    ];
-
-    // Multiply RGB matrix
-    let mut rgb_to_cam = [[0.0; 3]; 4];
-    for i in 0..4 {
-      for j in 0..3 {
-        rgb_to_cam[i][j] = 0.0;
-        for k in 0..3 {
-          rgb_to_cam[i][j] += self.xyz_to_cam[i][k] * rgb_to_xyz[k][j];
-        }
-      }
-    }
-
-    let mut neutralwb = [0 as f32; 4];
-    for i in 0..4 {
-      let mut num = 0.0;
-      for j in 0..3 {
-        num += rgb_to_cam[i][j];
-      }
-      neutralwb[i] = 1.0 / num;
-    }
-
-    [
-      neutralwb[0] / neutralwb[1],
-      neutralwb[1] / neutralwb[1],
-      neutralwb[2] / neutralwb[1],
-      neutralwb[3] / neutralwb[1],
-    ]
-  }
-
-  fn pseudoinverse(&self, inm: [[f32; 3]; 4]) -> [[f32; 4]; 3] {
-    let mut temp: [[f32; 6]; 3] = [[0.0; 6]; 3];
-
-    for i in 0..3 {
-      for j in 0..6 {
-        temp[i][j] = if j == i + 3 { 1.0 } else { 0.0 };
-      }
-      for j in 0..3 {
-        for k in 0..4 {
-          temp[i][j] += inm[k][i] * inm[k][j];
-        }
-      }
-    }
-
-    for i in 0..3 {
-      let mut num = temp[i][i];
-      for j in 0..6 {
-        temp[i][j] /= num;
-      }
-      for k in 0..3 {
-        if k == i {
-          continue;
-        }
-        num = temp[k][i];
-        for j in 0..6 {
-          temp[k][j] -= temp[i][j] * num;
-        }
-      }
-    }
-
-    let mut out: [[f32; 4]; 3] = [[0.0; 4]; 3];
-
-    for i in 0..4 {
-      for j in 0..3 {
-        out[j][i] = 0.0;
-        for k in 0..3 {
-          out[j][i] += temp[j][k + 3] * inm[i][k];
-        }
-      }
-    }
-
-    out
+    let options = RenderOptions {
+      steps: [Step::Rescale, Step::Demosaic, Step::CropActiveArea, Step::FujiRotate, Step::WhiteBalance]
+        .into_iter()
+        .collect(),
+      ..Default::default()
+    };
+    render_linear_raw(self.clone(), &options)
   }
 
   /// Returns the CFA pattern after the crop has been applied (and thus the pattern
@@ -803,16 +636,100 @@ impl RawImage {
     //self.cpp == 1 && !self.cfa.is_valid()
   }
 
-  /// Find the first matching color matrix by illumninat
+  /// Primary camera profile (IFD 0 of a DNG)
+  pub fn primary_camera_profile(&self) -> Option<&CameraProfile> {
+    self.camera_profiles.first()
+  }
+
+  /// Primary camera profile (IFD 0 of a DNG)
+  pub fn primary_camera_profile_mut(&mut self) -> Option<&mut CameraProfile> {
+    self.camera_profiles.first_mut()
+  }
+
+  /// Index of the camera profile selected by AsShotProfileName
   ///
-  /// First item in iterator has highest prio
-  pub fn color_matrix_find_first(&self, illuminants: impl IntoIterator<Item = Illuminant>) -> Option<(Illuminant, FlatColorMatrix)> {
-    for illu in illuminants.into_iter() {
-      if let Some(matrix) = self.color_matrix.get(&illu) {
-        return Some((illu, matrix.clone()));
+  /// A name with the prefix "Group: " selects a profile of that group (SDR
+  /// profiles first), otherwise the profile name must match (case sensitive
+  /// first). Without a name or match, the primary profile is used.
+  pub fn as_shot_camera_profile_index(&self) -> Option<usize> {
+    if self.camera_profiles.is_empty() {
+      return None;
+    }
+    let Some(name) = self.as_shot_profile_name.as_deref().filter(|name| !name.is_empty()) else {
+      return Some(0);
+    };
+    let profiles = &self.camera_profiles;
+    if let Some(group) = name.strip_prefix(PROFILE_GROUP_PREFIX).filter(|group| !group.is_empty()) {
+      let in_group = |profile: &CameraProfile| profile.group_name.as_deref() == Some(group);
+      let found = profiles
+        .iter()
+        .position(|profile| in_group(profile) && !profile.is_hdr())
+        .or_else(|| profiles.iter().position(in_group));
+      if found.is_some() {
+        return found;
       }
     }
-    None
+    let found = profiles.iter().position(|profile| profile.name.as_deref() == Some(name)).or_else(|| {
+      profiles
+        .iter()
+        .position(|profile| profile.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    });
+    if found.is_none() {
+      log::debug!("AsShotProfileName '{}' matches no camera profile, using the primary profile", name);
+    }
+    Some(found.unwrap_or(0))
+  }
+
+  /// Camera profile selected by AsShotProfileName, see [`Self::as_shot_camera_profile_index`]
+  pub fn as_shot_camera_profile(&self) -> Option<&CameraProfile> {
+    self.as_shot_camera_profile_index().map(|index| &self.camera_profiles[index])
+  }
+
+  /// Best color matrix of the as-shot camera profile for calculations based on D65,
+  /// see [`D65_PREFERENCE`]
+  pub fn best_color_matrix(&self) -> Option<(Illuminant, &FlatMatrix)> {
+    self.best_calibration_slot().map(|slot| (slot.illuminant, slot.color_matrix))
+  }
+
+  /// Slot of [`Self::best_color_matrix`] with all its calibration data
+  pub fn best_calibration_slot(&self) -> Option<CalibrationSlot<'_>> {
+    let profile = self.as_shot_camera_profile()?;
+    profile.calibration_slot(profile.best_slot(&D65_PREFERENCE)?, Some(&self.camera_calibration))
+  }
+
+  /// All slots of camera profile `index` with the camera calibration,
+  /// if it applies to the profile
+  pub fn calibration_slots(&self, index: usize) -> Vec<CalibrationSlot<'_>> {
+    self
+      .camera_profiles
+      .get(index)
+      .map(|profile| profile.unpack(Some(&self.camera_calibration)))
+      .unwrap_or_default()
+  }
+
+  /// RGBTables for camera profile `index`, the primary profile's tables (IFD 0) are the default
+  pub fn effective_rgb_tables(&self, index: usize) -> Option<&RgbTables> {
+    self
+      .camera_profiles
+      .get(index)
+      .and_then(|profile| profile.rgb_tables.as_ref())
+      .or_else(|| self.primary_camera_profile().and_then(|profile| profile.rgb_tables.as_ref()))
+  }
+
+  /// Gain table map for camera profile `index`: its ProfileGainTableMap2, the
+  /// primary profile's map (IFD 0) or the ProfileGainTableMap of the raw IFD
+  pub fn effective_gain_table_map(&self, index: usize) -> Option<&GainTableMap> {
+    self
+      .camera_profiles
+      .get(index)
+      .and_then(|profile| profile.gain_table_map.as_ref())
+      .or_else(|| self.primary_camera_profile().and_then(|profile| profile.gain_table_map.as_ref()))
+      .or(self.gain_table_map.as_ref())
+  }
+
+  /// BaselineExposureOffset of the as-shot camera profile
+  pub fn baseline_exposure_offset(&self) -> Option<f32> {
+    self.as_shot_camera_profile().and_then(|profile| profile.baseline_exposure_offset)
   }
 }
 
@@ -821,18 +738,200 @@ mod tests {
   use super::*;
 
   #[test]
-  fn blacklevel_shift() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let black = BlackLevel::new(&[1_u16, 2, 3, 4], 2, 2, 1).shift(1, 1);
-    assert_eq!(black.levels, vec![4_u16, 3, 2, 1].into_iter().map(Rational::from).collect::<Vec<Rational>>());
-
-    let black = BlackLevel::new(&[1_u16, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4], 2, 2, 3).shift(3, 3);
-    assert_eq!(
-      black.levels,
-      vec![4_u16, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1, 1]
-        .into_iter()
-        .map(Rational::from)
-        .collect::<Vec<Rational>>()
+  fn linearize_cfa_image() -> Result<()> {
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new("RGGB");
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    let mut rawimage = RawImage::new(
+      camera,
+      PixU16::new_with(vec![2048; 16 * 16], 16, 16),
+      1,
+      [2.0, 1.0, 1.5, f32::NAN],
+      photometric,
+      Some(BlackLevel::new(&[0_u32; 4], 2, 2, 1)),
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
     );
+    rawimage.active_area = Some(Rect::new(Point::new(2, 2), Dim2::new(12, 10)));
+    rawimage.crop_area = Some(Rect::new(Point::new(4, 4), Dim2::new(8, 6)));
+    rawimage.blackareas = vec![Rect::new(Point::zero(), Dim2::new(16, 2))];
+    rawimage.dng_opcodes_3 = Some(OpcodeList::new(Vec::new()));
+
+    let linear = rawimage.linearize()?;
+    assert_eq!((linear.width, linear.height, linear.cpp), (12, 10, 3));
+    assert_eq!(linear.photometric, RawPhotometricInterpretation::LinearRaw);
+    // The black level is subtracted and the image data is cropped to the ActiveArea
+    assert!(linear.blackareas.is_empty());
+    assert_eq!((linear.blacklevel, linear.whitelevel.0.clone()), (BlackLevel::zero(1, 1, 3), vec![1; 3]));
+    // The image data is the ActiveArea, the DefaultCrop is relative to it
+    assert_eq!(
+      (linear.active_area, linear.crop_area),
+      (None, Some(Rect::new(Point::new(2, 2), Dim2::new(8, 6))))
+    );
+    assert!(linear.dng_opcodes_3.is_some());
+    // The white balance of the demosaic is divided out again
+    let expected = 2048.0 / 4095.0;
+    assert!(linear.data.as_f32().iter().all(|v| (v - expected).abs() < 1e-5));
     Ok(())
+  }
+
+  #[test]
+  fn apply_scaling_removes_masked_areas() -> Result<()> {
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new("RGGB");
+    camera.active_area = Some([0, 2, 0, 0]);
+    camera.blackareah = Some((0, 2));
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    let mut rawimage = RawImage::new(
+      camera,
+      PixU16::new_with(vec![256; 8 * 8], 8, 8),
+      1,
+      [f32::NAN; 4],
+      photometric,
+      None,
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
+    );
+    // The black level is measured in the masked area
+    assert_eq!(rawimage.blackareas, [Rect::new(Point::zero(), Dim2::new(8, 2))]);
+    assert_eq!(rawimage.blacklevel, BlackLevel::new(&[256_u32; 4], 2, 2, 1));
+    rawimage.apply_scaling()?;
+    assert!(rawimage.blackareas.is_empty());
+    Ok(())
+  }
+
+  #[test]
+  fn masked_areas_of_the_camera() {
+    let mut camera = Camera::new();
+    camera.blackareah = Some((1, 2));
+    camera.blackareav = Some((0, 3));
+    let (dim, active_area) = (Dim2::new(16, 14), Rect::new(Point::new(4, 4), Dim2::new(10, 8)));
+    assert_eq!(
+      camera_masked_areas(&camera, dim, Some(active_area)),
+      [Rect::new(Point::new(4, 1), Dim2::new(10, 2)), Rect::new(Point::new(0, 4), Dim2::new(3, 8))]
+    );
+    // Without ActiveArea, the areas span the whole image
+    assert_eq!(
+      camera_masked_areas(&camera, dim, None),
+      [Rect::new(Point::new(0, 1), Dim2::new(16, 2)), Rect::new(Point::new(0, 0), Dim2::new(3, 14))]
+    );
+    // Areas exceeding the image and empty areas are dropped
+    camera.blackareah = Some((13, 2));
+    camera.blackareav = Some((2, 0));
+    assert!(camera_masked_areas(&camera, dim, Some(active_area)).is_empty());
+  }
+
+  #[test]
+  fn masked_areas_for_all_samples_per_pixel() {
+    let mut camera = Camera::new();
+    camera.active_area = Some([4, 2, 0, 0]);
+    camera.blackareah = Some((0, 2));
+    camera.blackareav = Some((0, 4));
+    // The areas are in pixel coordinates
+    let expected = [Rect::new(Point::new(4, 0), Dim2::new(12, 2)), Rect::new(Point::new(0, 2), Dim2::new(4, 8))];
+    for cpp in [1, 3] {
+      let image = RawImage::new(
+        camera.clone(),
+        PixU16::new_with(vec![0; 16 * 10 * cpp], 16 * cpp, 10),
+        cpp,
+        [f32::NAN; 4],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::zero(1, 1, cpp)),
+        Some(WhiteLevel::new_bits(12, cpp)),
+        false,
+      );
+      assert_eq!(image.active_area, Some(Rect::new(Point::new(4, 2), Dim2::new(12, 8))), "cpp {}", cpp);
+      assert_eq!(image.blackareas, expected, "cpp {}", cpp);
+      let image = RawImage::new_with_data(
+        camera.clone(),
+        RawImageData::Integer(vec![0; 16 * 10 * cpp]),
+        16 * cpp,
+        10,
+        cpp,
+        [f32::NAN; 4],
+        RawPhotometricInterpretation::LinearRaw,
+        Some(BlackLevel::zero(1, 1, cpp)),
+        Some(WhiteLevel::new_bits(12, cpp)),
+        false,
+      );
+      assert_eq!(image.blackareas, expected, "cpp {}", cpp);
+    }
+  }
+
+  #[test]
+  fn masked_areas_outside_of_the_image_are_not_measured() {
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new("RGGB");
+    camera.active_area = Some([4, 0, 0, 0]);
+    camera.blackareav = Some((14, 4));
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    let image = RawImage::new(
+      camera,
+      PixU16::new_with(vec![100; 16 * 8], 16, 8),
+      1,
+      [f32::NAN; 4],
+      photometric,
+      None,
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
+    );
+    assert!(image.blackareas.is_empty());
+    assert_eq!(image.blacklevel, BlackLevel::zero(1, 1, 1));
+  }
+
+  /// Image with camera profiles of the given names, group names and HDR flags
+  fn image_with_profiles(profiles: &[(&str, Option<&str>, bool)]) -> RawImage {
+    use crate::camera_profile::ProfileDynamicRange;
+
+    let mut image = RawImage::new(
+      Camera::new(),
+      PixU16::new_with(vec![0; 3], 3, 1),
+      3,
+      [1.0, 1.0, 1.0, f32::NAN],
+      RawPhotometricInterpretation::LinearRaw,
+      Some(BlackLevel::zero(1, 1, 3)),
+      Some(WhiteLevel::new(vec![1; 3])),
+      false,
+    );
+    image.camera_profiles = profiles
+      .iter()
+      .map(|(name, group, hdr)| CameraProfile {
+        name: Some(name.to_string()),
+        group_name: group.map(String::from),
+        dynamic_range: Some(ProfileDynamicRange {
+          version: 1,
+          dynamic_range: *hdr as u16,
+          hint_max_output_value: 0.0,
+        }),
+        ..Default::default()
+      })
+      .collect();
+    image
+  }
+
+  #[test]
+  fn as_shot_camera_profile() {
+    let mut image = image_with_profiles(&[]);
+    assert_eq!(image.as_shot_camera_profile_index(), None);
+
+    let mut image_with = |name: Option<&str>| {
+      image = image_with_profiles(&[
+        ("Primary", None, false),
+        ("Portrait HDR", Some("Portrait"), true),
+        ("Portrait SDR", Some("Portrait"), false),
+        ("Landscape HDR", Some("Landscape"), true),
+      ]);
+      image.as_shot_profile_name = name.map(String::from);
+      image.as_shot_camera_profile_index()
+    };
+    assert_eq!(image_with(None), Some(0));
+    assert_eq!(image_with(Some("")), Some(0));
+    assert_eq!(image_with(Some("Portrait HDR")), Some(1));
+    assert_eq!(image_with(Some("portrait sdr")), Some(2));
+    // SDR profiles of a group are preferred
+    assert_eq!(image_with(Some("Group: Portrait")), Some(2));
+    assert_eq!(image_with(Some("Group: Landscape")), Some(3));
+    assert_eq!(image_with(Some("Unknown")), Some(0));
+    assert_eq!(image_with(Some("Group: Unknown")), Some(0));
   }
 }

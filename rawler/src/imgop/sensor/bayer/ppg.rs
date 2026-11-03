@@ -8,7 +8,7 @@ use std::{ops::Add, time::Instant};
 use crate::{
   cfa::{CFA, CFA_COLOR_B, CFA_COLOR_G, CFA_COLOR_R, PlaneColor},
   imgop::{Rect, sensor::Demosaic},
-  pixarray::{Color2D, PixF32, RgbF32},
+  pixarray::{Color2D, ImageView, RgbF32},
 };
 
 #[derive(Default)]
@@ -26,7 +26,8 @@ impl PPGDemosaic {
 /// Source on Internet Archive:
 /// [](https://web.archive.org/web/20160923211135/https://sites.google.com/site/chklin/demosaic/)
 ///
-/// This is a simple algorithm but provides acceptable results.
+/// This is a simple algorithm but provides acceptable results. Like the color
+/// differences it interpolates, it works best on white balanced data.
 ///
 /// # Panics
 ///
@@ -34,7 +35,8 @@ impl PPGDemosaic {
 /// to check the pattern before calling.
 impl Demosaic<f32, 3> for PPGDemosaic {
   /// Debayer image by using the PPG (Patterned Pixel Grouping) algorithm.
-  fn demosaic(&self, pixels: &PixF32, cfa: &CFA, _colors: &PlaneColor, roi: Rect) -> Color2D<f32, 3> {
+  fn demosaic(&self, pixels: ImageView<'_, f32>, cfa: &CFA, _colors: &PlaneColor, roi: Rect) -> Color2D<f32, 3> {
+    assert_eq!(pixels.channels(), 1, "Mosaic data must have one channel");
     // PPG can only applied to pure RGGB or variants.
     if !cfa.is_rgb() {
       panic!("CFA pattern '{}' is not a RGB pattern, can not demosaic with PPG", cfa);
@@ -46,7 +48,7 @@ impl Demosaic<f32, 3> for PPGDemosaic {
     let cfa_roi = cfa.shift(roi.p.x, roi.p.y);
 
     // Expand the bayer data to full RGB channel image, but only for ROI
-    let mut rgb = super::expand_bayer_rgb(pixels.pixels(), pixels.dim(), cfa, roi);
+    let mut rgb = super::expand_bayer_rgb(pixels.as_slice(), pixels.dim(), cfa, roi);
 
     // Now interpolate the missing channels
     interpolate_borders(&mut rgb, &cfa_roi);
@@ -249,11 +251,17 @@ fn interpolate_rb_at_non_green(img: &mut RgbF32, shifted: &CFA) {
 }
 
 /// PPG helper procedure to calculate hue transit
+///
+/// `v1` and `v3` of a color plane are interpolated at the position of `l2`,
+/// `l1` to `l3` are the green values. Unless green changes monotonically, the
+/// color difference to green is interpolated. Lin's description damps the
+/// green term by 1/4, the full color difference (1/2, like dcraw's PPG) keeps
+/// neutral edges of white balanced data neutral.
 #[inline(always)]
 fn hue_transit(l1: f32, l2: f32, l3: f32, v1: f32, v3: f32) -> f32 {
   if (l1 < l2 && l2 < l3) || (l1 > l2 && l2 > l3) {
     v1 + (v3 - v1) * (l2 - l1) / (l3 - l1)
   } else {
-    (v1 + v3) / 2.0 + (l2 * 2.0 - l1 - l3) / 4.0
+    (v1 + v3) / 2.0 + (l2 * 2.0 - l1 - l3) / 2.0
   }
 }

@@ -303,6 +303,14 @@ impl SRational {
   pub fn new(n: i32, d: i32) -> Self {
     Self { n, d }
   }
+
+  pub fn new_f32(n: f32, d: i32) -> Self {
+    Self::new((n * d as f32) as i32, d)
+  }
+
+  pub fn as_f32(&self) -> f32 {
+    self.n as f32 / self.d as f32
+  }
 }
 
 impl PartialEq for SRational {
@@ -874,7 +882,7 @@ impl Value {
         ),
         Self::SShort(v) => Ok((v[0] as u32) | ((*v.get(1).unwrap_or(&0) as u32) << 16)),
         Self::SLong(v) => Ok(v[0] as u32),
-        Self::Float(v) => Ok(v[0] as u32),
+        Self::Float(v) => Ok(v[0].to_bits()),
         Self::Unknown(_, v) => Ok(
           (*v.get(0).unwrap_or(&0) as u32)
             | ((*v.get(1).unwrap_or(&0) as u32) << 8)
@@ -1355,5 +1363,11 @@ mod tests {
     let a = SRational::new(-200, 1);
     let b = SRational::new(-300, 10);
     assert!(a < b);
+  }
+
+  #[test]
+  fn embedded_float_keeps_bits() {
+    assert_eq!(Value::from(1.0_f32).as_embedded().expect("embedded"), 1.0_f32.to_bits());
+    assert_eq!(Value::from(-0.25_f32).as_embedded().expect("embedded"), (-0.25_f32).to_bits());
   }
 }

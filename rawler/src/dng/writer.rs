@@ -5,35 +5,36 @@ use std::{
   time::Instant,
 };
 
-use image::{DynamicImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{DynamicImage, ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use log::debug;
 use rayon::prelude::*;
 
+use crate::tags::{DngTag, TiffCommonTag};
 use crate::{
   CFA, RawImage, RawImageData,
+  compressors::jpegxl::{self, LossyTransfer, TileSamples, TileSettings},
   decoders::{Camera, RawMetadata},
   dng::rect_to_dng_area,
   envparams::{rawler_dng_multistrip_threshold, rawler_dng_rows_per_strip},
   formats::tiff::{
-    CompressionMethod, PhotometricInterpretation, PreviewColorSpace, Rational, TiffError, Value,
+    CompressionMethod, PhotometricInterpretation, PreviewColorSpace, Rational, SRational, TiffError, Value,
     writer::{DirectoryWriter, TiffWriter, transfer_entry},
   },
-  imgop::{Dim2, Point, Rect},
+  imgop::{Dim2, Point, Rect, blacklevel::check_masked_areas},
   ljpeg92::LjpegCompressor,
-  pixarray::PixU16,
+  mask::MaskImage,
+  pixarray::{Pix2D, PixU16, interleave_cols, interleave_rows},
   rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel},
   tags::ExifTag,
   tiles::ImageTiler,
 };
-use crate::{
-  formats::tiff::SRational,
-  imgop::xyz::Illuminant,
-  tags::{DngTag, TiffCommonTag},
-};
 
 use super::{
-  CropMode, DNG_VERSION_V1_0, DNG_VERSION_V1_1, DNG_VERSION_V1_4, DNG_VERSION_V1_6, DngCompression, DngPhotometricConversion, DngVersionNumber,
-  opcodes::OpcodeStage, original::OriginalCompressed,
+  CompressionParams, CropMode, DNG_VERSION_V1_0, DNG_VERSION_V1_1, DNG_VERSION_V1_4, DNG_VERSION_V1_6, DNG_VERSION_V1_7, DNG_VERSION_V1_7_1, DngCompression,
+  DngPhotometricConversion, DngVersionNumber, JxlParams,
+  camera_profile_tags::{extra_camera_profile_data, rationals, write_camera_calibration, write_camera_profile, write_gain_table_map_v1, write_string},
+  opcodes::OpcodeStage,
+  original::OriginalCompressed,
 };
 
 pub type DngError = TiffError;
@@ -50,6 +51,8 @@ where
   //preview_ifd: DirectoryWriter,
   exif_ifd: DirectoryWriter,
   subs: Vec<u32>,
+  /// DNGVersion of the output
+  version: DngVersionNumber,
   /// Highest DNGBackwardVersion the output is allowed to declare
   max_backward_version: DngVersionNumber,
   /// DNGBackwardVersion required by the features used so far
@@ -62,6 +65,8 @@ where
 {
   writer: &'w mut DngWriter<B>,
   ifd: Option<DirectoryWriter>,
+  /// IFDs of the masks of the image, added after `ifd`
+  mask_ifds: Vec<DirectoryWriter>,
 }
 
 impl<'w, B> SubFrameWriter<'w, B>
@@ -77,7 +82,11 @@ where
       ifd.add_tag(TiffCommonTag::NewSubFileType, subtype);
       Some(ifd)
     };
-    Self { ifd, writer }
+    Self {
+      ifd,
+      writer,
+      mask_ifds: Vec::new(),
+    }
   }
 
   pub fn ifd(&mut self) -> &DirectoryWriter {
@@ -88,7 +97,7 @@ where
     self.ifd.as_mut().unwrap_or(self.writer.root_ifd_mut())
   }
 
-  pub fn rgb_image_u8(&mut self, data: &[u8], width: usize, height: usize, compression: DngCompression, predictor: u8) -> Result<()> {
+  pub fn rgb_image_u8(&mut self, data: &[u8], width: usize, height: usize, compression: DngCompression, params: &CompressionParams) -> Result<()> {
     let cpp = 3;
     let rawimagedata = PixU16::new_with(data.iter().copied().map(u16::from).collect(), width * cpp, height);
     let mut cam = Camera::new();
@@ -99,10 +108,10 @@ where
     let whitelevel = Some(WhiteLevel::new_bits(8, cpp));
     let photometric = RawPhotometricInterpretation::LinearRaw;
     let rawimage = RawImage::new(cam, rawimagedata, cpp, wb_coeffs, photometric, blacklevel, whitelevel, false);
-    self.raw_image(&rawimage, CropMode::None, compression, DngPhotometricConversion::Original, predictor)
+    self.raw_image(&rawimage, CropMode::None, compression, DngPhotometricConversion::Original, params)
   }
 
-  pub fn rgb_image_u16(&mut self, data: &[u16], width: usize, height: usize, compression: DngCompression, predictor: u8) -> Result<()> {
+  pub fn rgb_image_u16(&mut self, data: &[u16], width: usize, height: usize, compression: DngCompression, params: &CompressionParams) -> Result<()> {
     let cpp = 3;
     let rawimagedata = PixU16::new_with(data.to_vec(), width * cpp, height);
     let mut cam = Camera::new();
@@ -113,7 +122,26 @@ where
     let whitelevel = Some(WhiteLevel::new_bits(16, cpp));
     let photometric = RawPhotometricInterpretation::LinearRaw;
     let rawimage = RawImage::new(cam, rawimagedata, cpp, wb_coeffs, photometric, blacklevel, whitelevel, false);
-    self.raw_image(&rawimage, CropMode::None, compression, DngPhotometricConversion::Original, predictor)
+    self.raw_image(&rawimage, CropMode::None, compression, DngPhotometricConversion::Original, params)
+  }
+
+  /// Write `mask` as the image data of this IFD with the PhotometricInterpretation
+  /// `photometric`, see [`write_mask_image`]
+  pub fn mask_image(&mut self, mask: &MaskImage, photometric: PhotometricInterpretation) -> Result<()> {
+    let Self { writer, ifd, .. } = self;
+    let ifd = match ifd {
+      Some(ifd) => ifd,
+      None => &mut writer.root_ifd,
+    };
+    write_mask_image(&mut writer.dng, ifd, mask, photometric)
+  }
+
+  /// IFD of `mask` with the NewSubFileType `subtype`, which follows the IFD of the image
+  fn mask_ifd(&mut self, subtype: u32, mask: &MaskImage, photometric: PhotometricInterpretation) -> Result<DirectoryWriter> {
+    let mut ifd = DirectoryWriter::new();
+    ifd.add_tag(TiffCommonTag::NewSubFileType, subtype);
+    write_mask_image(&mut self.writer.dng, &mut ifd, mask, photometric)?;
+    Ok(ifd)
   }
 
   pub fn image(&mut self, _image: &RawImageData, _width: u16, _height: u16) -> Result<()> {
@@ -126,17 +154,17 @@ where
     cropmode: CropMode,
     compression: DngCompression,
     photometric_conversion: DngPhotometricConversion,
-    predictor: u8,
+    params: &CompressionParams,
   ) -> Result<()> {
     match photometric_conversion {
-      DngPhotometricConversion::Original => self.write_rawimage(Cow::Borrowed(rawimage), cropmode, compression, predictor)?,
+      DngPhotometricConversion::Original => self.write_rawimage(Cow::Borrowed(rawimage), cropmode, compression, params)?,
 
       DngPhotometricConversion::Linear => {
         if rawimage.cpp == 3 {
-          self.write_rawimage(Cow::Borrowed(rawimage), cropmode, compression, predictor)?;
+          self.write_rawimage(Cow::Borrowed(rawimage), cropmode, compression, params)?;
         } else {
           let rawimage = rawimage.linearize().map_err(|e| DngError::General(format!("linearization failed: {}", e)))?;
-          self.write_rawimage(Cow::Borrowed(&rawimage), cropmode, compression, predictor)?;
+          self.write_rawimage(Cow::Borrowed(&rawimage), cropmode, compression, params)?;
         }
       }
     }
@@ -150,17 +178,42 @@ where
     Ok(())
   }
 
-  fn write_rawimage(&mut self, mut rawimage: Cow<RawImage>, cropmode: CropMode, compression: DngCompression, predictor: u8) -> Result<()> {
+  fn write_rawimage(&mut self, mut rawimage: Cow<RawImage>, cropmode: CropMode, compression: DngCompression, params: &CompressionParams) -> Result<()> {
     // Readers process OpcodeList2 and OpcodeList3 on 16 bit data for 16 bit integer
     // raw data, otherwise on floats (as in the DNG SDK).
     let source_integer = match rawimage.data {
       RawImageData::Integer(_) => true,
       RawImageData::Float(_) => rawimage.scaled_from_integer,
     };
+    // Area of the image data, without padding added for compression
+    let image_area = Rect::new(Point::new(0, 0), Dim2::new(rawimage.width, rawimage.height));
     // The table maps the stored integer values, it must be applied by apply_scaling()
     // before the data is converted to floats.
     if rawimage.linearization_table.is_some() && matches!(rawimage.data, RawImageData::Float(_)) {
       return Err(DngError::General("LinearizationTable requires integer image data".into()));
+    }
+    if compression == DngCompression::Lossy {
+      self.writer.update_backward_version(DNG_VERSION_V1_4, "Lossy JPEG compression")?;
+      to_lossy_8bit(rawimage.to_mut())?;
+    }
+    if compression == DngCompression::JpegXl {
+      // Fail before any processing if libjxl is missing
+      jpegxl::libjxl_version().map_err(DngError::General)?;
+      self.writer.update_backward_version(DNG_VERSION_V1_7, "JPEG XL compression")?;
+      if jxl_interleave(&rawimage).is_some() {
+        self.writer.update_backward_version(DNG_VERSION_V1_7_1, "ColumnInterleaveFactor")?;
+      }
+      if matches!(rawimage.data, RawImageData::Float(_)) && !jxl_stores_float(&rawimage) {
+        float_to_integer(rawimage.to_mut());
+      }
+      if !params.jxl.is_lossless() {
+        if matches!(rawimage.data, RawImageData::Integer(_)) {
+          to_jxl_lossy_16bit(rawimage.to_mut());
+        }
+        if jxl_interleave(&rawimage).is_some() {
+          pad_jxl_fields(rawimage.to_mut());
+        }
+      }
     }
     if matches!(rawimage.data, RawImageData::Float(_))
       && (compression == DngCompression::Lossless || !self.writer.backward_version_allows(DNG_VERSION_V1_4, "Floating point image data"))
@@ -179,34 +232,19 @@ where
 
     if rawimage.cpp > 1 || matches!(rawimage.photometric, RawPhotometricInterpretation::Cfa(_)) {
       self.writer.as_shot_neutral(wbcoeff_to_tiff_value(&rawimage));
-      // Add matrix and illumninant
-      let mut available_matrices = rawimage.color_matrix.clone();
-      if let Some(first_key) = available_matrices.keys().next().cloned() {
-        let first_matrix = available_matrices
-          .remove_entry(&Illuminant::A)
-          .or_else(|| available_matrices.remove_entry(&Illuminant::A))
-          .or_else(|| available_matrices.remove_entry(&first_key))
-          .expect("No matrix found");
-        self
-          .writer
-          .color_matrix(1, first_matrix.0, matrix_to_tiff_value(&first_matrix.1, 10_000).as_slice());
-        if let Some(second_matrix) = available_matrices
-          .remove_entry(&Illuminant::D65)
-          .or_else(|| available_matrices.remove_entry(&Illuminant::D50))
-        {
-          self
-            .writer
-            .color_matrix(2, second_matrix.0, matrix_to_tiff_value(&second_matrix.1, 10_000).as_slice());
-        }
-      }
+      let color_planes = match &rawimage.photometric {
+        RawPhotometricInterpretation::Cfa(config) => config.colors.plane_count(),
+        _ => rawimage.cpp,
+      };
+      self.writer.camera_profiles(&rawimage, color_planes)?;
     }
 
     let full_size = Rect::new(Point::new(0, 0), Dim2::new(rawimage.width, rawimage.height));
 
-    // Active area or uncropped
+    // Active area or uncropped, padding is never part of the active area
     let mut active_area: Rect = match cropmode {
-      CropMode::ActiveArea | CropMode::Best => rawimage.active_area.unwrap_or(full_size),
-      CropMode::None => full_size,
+      CropMode::ActiveArea | CropMode::Best => rawimage.active_area.unwrap_or(image_area),
+      CropMode::None => image_area,
     };
 
     assert!(active_area.p.x + active_area.d.w <= rawimage.width);
@@ -273,7 +311,7 @@ where
     }
 
     // Blacklevel
-    let blacklevel = rawimage.blacklevel.shift(active_area.p.x, active_area.p.y);
+    let blacklevel = rawimage.blacklevel.shift_pattern(active_area.p.x, active_area.p.y);
 
     self
       .ifd_mut()
@@ -295,9 +333,35 @@ where
       self.ifd_mut().add_tag(DngTag::BlackLevel, blacklevel.levels.as_slice());
     }
 
+    // The differences of the columns and rows belong to the ActiveArea of the raw image
+    for (tag, deltas, count) in [
+      (DngTag::BlackLevelDeltaH, &blacklevel.delta_h, active_area.d.w),
+      (DngTag::BlackLevelDeltaV, &blacklevel.delta_v, active_area.d.h),
+    ] {
+      if deltas.iter().all(|delta| delta.n == 0) {
+        continue;
+      }
+      if rawimage.active_area.unwrap_or(image_area) == active_area && deltas.len() == count {
+        self.ifd_mut().add_tag(tag, deltas.as_slice());
+      } else {
+        log::warn!(
+          "{:?} with {} values doesn't match the ActiveArea {:?} of the DNG, it is not written",
+          tag,
+          deltas.len(),
+          active_area
+        );
+      }
+    }
+
+    // Masked pixels are only stored outside of the ActiveArea
     if !rawimage.blackareas.is_empty() {
-      let data: Vec<u16> = rawimage.blackareas.iter().flat_map(rect_to_dng_area).collect();
-      self.ifd_mut().add_tag(DngTag::MaskedAreas, &data);
+      if active_area == full_size {
+        log::debug!("MaskedAreas are not written, the ActiveArea is the whole image");
+      } else if let Err(err) = check_masked_areas(&rawimage.blackareas, full_size.d, active_area) {
+        log::warn!("MaskedAreas are not written: {}", err);
+      } else {
+        self.ifd_mut().add_tag(DngTag::MaskedAreas, masked_areas_value(&rawimage.blackareas));
+      }
     }
 
     self.ifd_mut().add_tag(TiffCommonTag::SamplesPerPixel, rawimage.cpp as u16);
@@ -349,11 +413,11 @@ where
           .writer
           .update_backward_version(opcode.version(), &format!("required opcode {} in {}", opcode.name(), stage))?;
       }
-      if stage != OpcodeStage::List1 && rawimage.active_area.unwrap_or(full_size) != active_area {
+      if stage != OpcodeStage::List1 && rawimage.active_area.unwrap_or(image_area) != active_area {
         log::warn!(
           "{} is relative to ActiveArea {:?}, but ActiveArea {:?} is written, opcodes may affect the wrong image area",
           stage,
-          rawimage.active_area.unwrap_or(full_size),
+          rawimage.active_area.unwrap_or(image_area),
           active_area
         );
       }
@@ -363,6 +427,13 @@ where
       self.ifd_mut().add_tag(tag, Value::Undefined(data));
     }
 
+    if let Some(map) = &rawimage.gain_table_map {
+      write_gain_table_map_v1(self.ifd_mut(), map);
+    }
+
+    // Semantic masks cover the field of view of the ActiveArea
+    self.write_masks(&rawimage, rawimage.active_area.unwrap_or(image_area) == active_area)?;
+
     match compression {
       DngCompression::Uncompressed => {
         self.ifd_mut().add_tag(TiffCommonTag::Compression, CompressionMethod::None);
@@ -370,7 +441,15 @@ where
       }
       DngCompression::Lossless => {
         self.ifd_mut().add_tag(TiffCommonTag::Compression, CompressionMethod::ModernJPEG);
-        dng_put_raw_ljpeg(self, &rawimage, predictor)?;
+        dng_put_raw_ljpeg(self, &rawimage, params.ljpeg92_predictor)?;
+      }
+      DngCompression::Lossy => {
+        self.ifd_mut().add_tag(TiffCommonTag::Compression, CompressionMethod::LossyJPEG);
+        dng_put_raw_lossy_jpeg(self, &rawimage, params.lossy_jpeg_quality)?;
+      }
+      DngCompression::JpegXl => {
+        self.ifd_mut().add_tag(TiffCommonTag::Compression, CompressionMethod::JPEGXL);
+        dng_put_raw_jxl(self, &rawimage, &params.jxl)?;
       }
     }
 
@@ -423,9 +502,56 @@ where
   }
 
   pub fn finalize(self) -> Result<()> {
-    if let Some(ifd) = self.ifd {
+    for ifd in self.ifd.into_iter().chain(self.mask_ifds) {
       let offset = ifd.build(&mut self.writer.dng)?;
       self.writer.subs.push(offset);
+    }
+    Ok(())
+  }
+
+  /// Write the masks of `rawimage` into IFDs, which follow the IFD of the image.
+  /// `same_field_of_view` is false if the written ActiveArea covers another area
+  /// than the ActiveArea of `rawimage`, the semantic masks don't match it then.
+  fn write_masks(&mut self, rawimage: &RawImage, same_field_of_view: bool) -> Result<()> {
+    if let Some(mask) = &rawimage.transparency_mask {
+      if mask.dim() != Dim2::new(rawimage.width, rawimage.height) {
+        log::warn!(
+          "Transparency mask of {}x{} pixels doesn't match the image of {}x{} pixels, it is not written",
+          mask.width,
+          mask.height,
+          rawimage.width,
+          rawimage.height
+        );
+      } else if self.writer.backward_version_allows(DNG_VERSION_V1_4, "Transparency mask") {
+        self.writer.update_backward_version(DNG_VERSION_V1_4, "Transparency mask")?;
+        let ifd = self.mask_ifd(4, mask, PhotometricInterpretation::TransparencyMask)?;
+        self.mask_ifds.push(ifd);
+      } else {
+        log::warn!("Transparency mask is not written, it requires DNGBackwardVersion 1.4");
+      }
+    }
+    if rawimage.semantic_masks.is_empty() {
+      return Ok(());
+    }
+    if self.writer.version < DNG_VERSION_V1_6 {
+      log::warn!("Semantic masks are not written, they require DNGVersion 1.6");
+      return Ok(());
+    }
+    if !same_field_of_view {
+      log::warn!("Semantic masks are not written, the written ActiveArea covers another area");
+      return Ok(());
+    }
+    // Semantic masks don't raise the DNGBackwardVersion, as reading them is optional
+    for mask in &rawimage.semantic_masks {
+      let mut ifd = self.mask_ifd(0x10004, &mask.image, PhotometricInterpretation::PhotometricMask)?;
+      ifd.add_tag(DngTag::SemanticName, mask.name.as_str());
+      if let Some(instance_id) = &mask.instance_id {
+        ifd.add_tag(DngTag::SemanticInstanceID, instance_id.as_str());
+      }
+      if let Some(area) = &mask.sub_area {
+        ifd.add_tag(DngTag::MaskSubArea, &area[..]);
+      }
+      self.mask_ifds.push(ifd);
     }
     Ok(())
   }
@@ -436,7 +562,7 @@ where
   B: Write + Seek,
 {
   pub fn new(buf: B, backward_version: DngVersionNumber) -> Result<Self> {
-    Self::new_with_version(buf, DNG_VERSION_V1_6, backward_version)
+    Self::new_with_version(buf, DNG_VERSION_V1_7_1, backward_version)
   }
 
   /// Create a new DNG writer with explicit DNGVersion.
@@ -465,6 +591,7 @@ where
       root_ifd,
       exif_ifd,
       subs: Vec::new(),
+      version,
       max_backward_version,
       dng_backward_version: DNG_VERSION_V1_0,
     })
@@ -510,18 +637,46 @@ where
     }
   }
 
-  pub fn color_matrix(&mut self, slot: usize, illu: Illuminant, matrix: impl AsRef<[SRational]>) {
-    match slot {
-      1 => {
-        self.root_ifd.add_tag(DngTag::CalibrationIlluminant1, u16::from(illu));
-        self.root_ifd.add_tag(DngTag::ColorMatrix1, matrix.as_ref());
+  /// Write the camera profiles of `rawimage` with `color_planes` color planes, the
+  /// camera calibration, AnalogBalance and AsShotProfileName.
+  ///
+  /// The first profile is written to IFD 0, others are extra camera profiles.
+  pub fn camera_profiles(&mut self, rawimage: &RawImage, color_planes: usize) -> Result<()> {
+    const CUSTOM_ILLUMINANT: &str = "Custom calibration illuminant";
+    let mut extra_profiles = Vec::new();
+    for (index, profile) in rawimage.camera_profiles.iter().enumerate() {
+      let mut profile = profile.clone();
+      // ReductionMatrix is required for more than three color planes, and not allowed otherwise
+      profile.reduction_matrix = if color_planes > 3 { profile.reduction_matrices() } else { Default::default() };
+      let version = profile.min_backward_version();
+      if self.backward_version_allows(version, CUSTOM_ILLUMINANT) {
+        self.update_backward_version(version, CUSTOM_ILLUMINANT)?;
+      } else {
+        log::warn!(
+          "Camera profile {} uses a custom calibration illuminant, which requires DNG backward version {}. It is replaced by the nearest standard illuminant.",
+          index,
+          version
+        );
+        profile = profile.with_standard_illuminants();
       }
-      2 => {
-        self.root_ifd.add_tag(DngTag::CalibrationIlluminant2, u16::from(illu));
-        self.root_ifd.add_tag(DngTag::ColorMatrix2, matrix.as_ref());
+      if index == 0 {
+        write_camera_profile(&mut self.root_ifd, &profile);
+      } else {
+        let data = extra_camera_profile_data(&profile)?;
+        extra_profiles.push(self.dng.write_data(&data)?);
       }
-      _ => todo!(),
     }
+    if !extra_profiles.is_empty() {
+      self.root_ifd.add_tag(DngTag::ExtraCameraProfiles, extra_profiles.as_slice());
+    }
+    write_camera_calibration(&mut self.root_ifd, &rawimage.camera_calibration);
+    if let Some(balance) = &rawimage.analog_balance {
+      self.root_ifd.add_tag(DngTag::AnalogBalance, rationals(balance).as_slice());
+    }
+    if let Some(name) = &rawimage.as_shot_profile_name {
+      write_string(&mut self.root_ifd, DngTag::AsShotProfileName, name);
+    }
+    Ok(())
   }
 
   pub fn load_metadata(&mut self, metadata: &RawMetadata) -> Result<()> {
@@ -626,6 +781,16 @@ where
   }
 }
 
+/// MaskedAreas in top, left, bottom, right order, as SHORT if all values fit
+fn masked_areas_value(areas: &[Rect]) -> Value {
+  let coords: Vec<usize> = areas.iter().flat_map(Rect::as_tlbr).collect();
+  if coords.iter().all(|x| *x <= u16::MAX as usize) {
+    Value::Short(coords.into_iter().map(|x| x as u16).collect())
+  } else {
+    Value::Long(coords.into_iter().map(|x| x as u32).collect())
+  }
+}
+
 /// Convert floating point image data to 16 bit integer data
 ///
 /// The highest white level is scaled to the full u16 range, sample values,
@@ -645,7 +810,196 @@ fn float_to_integer(rawimage: &mut RawImage) {
       Rational::new_f32(level, 1000)
     };
   });
+  let blacklevel = &mut rawimage.blacklevel;
+  blacklevel.delta_h.iter_mut().chain(blacklevel.delta_v.iter_mut()).for_each(|x| {
+    let delta = scale(x.as_f32());
+    *x = if delta.fract() == 0.0 {
+      SRational::new(delta as i32, 1)
+    } else {
+      SRational::new_f32(delta, 1000)
+    };
+  });
   rawimage.bps = 16; // Reset bps as integers are scaled to u16 range.
+}
+
+/// Slope at the origin of the encoding curve for 8 bit lossy compressed data
+const LOSSY_CURVE_SLOPE: f64 = 1.0 / 128.0;
+
+/// LinearizationTable for 8 bit lossy compressed data
+///
+/// Maps code y (scaled to 0.0 .. 1.0) to the linear value x = s·y + (1−s)·y³,
+/// scaled to the 16 bit range.
+fn lossy_linearization_table() -> Vec<u16> {
+  (0..=u8::MAX)
+    .map(|code| {
+      let y = code as f64 / u8::MAX as f64;
+      let x = LOSSY_CURVE_SLOPE * y + (1.0 - LOSSY_CURVE_SLOPE) * y.powi(3);
+      (x * u16::MAX as f64).round() as u16
+    })
+    .collect()
+}
+
+/// Convert image data to 8 bit codes for lossy JPEG compression
+///
+/// Lossy JPEG requires 8 bit LinearRaw data. The data is scaled to linear
+/// 0.0 .. 1.0 and each sample is encoded to the nearest code of
+/// [`lossy_linearization_table`], which is stored as LinearizationTable.
+fn to_lossy_8bit(rawimage: &mut RawImage) -> Result<()> {
+  match rawimage.photometric {
+    RawPhotometricInterpretation::Cfa(_) => {
+      return Err(DngError::General("Lossy JPEG compression requires demosaiced (LinearRaw) image data".into()));
+    }
+    // A single plane LinearRaw image is the same as BlackIsZero
+    RawPhotometricInterpretation::BlackIsZero => rawimage.photometric = RawPhotometricInterpretation::LinearRaw,
+    RawPhotometricInterpretation::LinearRaw => {}
+  }
+  if rawimage.cpp != 1 && rawimage.cpp != 3 {
+    return Err(DngError::General(format!(
+      "Lossy JPEG compression requires 1 or 3 samples per pixel, got {}",
+      rawimage.cpp
+    )));
+  }
+  let normalized = matches!(rawimage.data, RawImageData::Float(_)) && rawimage.blacklevel.is_zero() && rawimage.whitelevel.0.iter().all(|x| *x == 1);
+  if !normalized {
+    rawimage
+      .apply_scaling()
+      .map_err(|err| DngError::General(format!("Scaling for lossy compression failed: {}", err)))?;
+  }
+  let table = lossy_linearization_table();
+  // Decision levels between adjacent codes, so each sample gets the nearest code
+  let levels: Vec<f32> = table.windows(2).map(|pair| (pair[0] as f32 + pair[1] as f32) / 2.0 / u16::MAX as f32).collect();
+  let codes: Vec<u16> = rawimage
+    .data
+    .as_f32()
+    .par_iter()
+    .map(|v| levels.partition_point(|level| level < v) as u16)
+    .collect();
+  rawimage.data = RawImageData::Integer(codes);
+  rawimage.linearization_table = Some(table);
+  rawimage.blacklevel = BlackLevel::zero(1, 1, rawimage.cpp);
+  rawimage.whitelevel = WhiteLevel::new_bits(16, rawimage.cpp);
+  rawimage.bps = 8;
+  Ok(())
+}
+
+/// Slope at the origin of the encoding curve for 16 bit lossy JPEG XL data
+const JXL_LOSSY_CURVE_SLOPE: f64 = 1.0 / 16.0;
+
+/// Interleave factors (rows, columns) for JPEG XL compression of CFA data
+///
+/// CFA data is stored as sub-images of the single colours of the pattern,
+/// see DNG RowInterleaveFactor and ColumnInterleaveFactor.
+fn jxl_interleave(rawimage: &RawImage) -> Option<(usize, usize)> {
+  match &rawimage.photometric {
+    RawPhotometricInterpretation::Cfa(config) if config.cfa.height < rawimage.height && config.cfa.width < rawimage.width => {
+      Some((config.cfa.height, config.cfa.width))
+    }
+    _ => None,
+  }
+}
+
+/// Check if floating point data is stored as half floats with JPEG XL
+///
+/// Floats derived from integer raw data are stored exactly as 16 bit integers,
+/// as are floats out of the half float range (e.g. integers above 16 bits).
+fn jxl_stores_float(rawimage: &RawImage) -> bool {
+  matches!(rawimage.data, RawImageData::Float(_)) && !rawimage.scaled_from_integer && rawimage.whitelevel.0.iter().all(|x| *x as f32 <= half::f16::MAX.to_f32())
+}
+
+/// Length of JPEG XL tiles of about 1024 pixels, which split `len` evenly
+fn jxl_tile_size(len: usize) -> usize {
+  let count = len.div_ceil(1024).max(1);
+  len.div_ceil(count).next_multiple_of(16)
+}
+
+/// Encode integer data for lossy JPEG XL compression
+///
+/// The linear values (after an existing LinearizationTable) are encoded to 16 bit
+/// codes by x = s·y + (1−s)·y³. The new
+/// LinearizationTable maps the codes back to the linear values, so black and white
+/// levels keep their units and values below the black level are kept.
+fn to_jxl_lossy_16bit(rawimage: &mut RawImage) {
+  let table = rawimage.linearization_table.take();
+  let RawImageData::Integer(data) = &rawimage.data else {
+    rawimage.linearization_table = table;
+    return;
+  };
+  let linear = |v: u16| -> u16 {
+    match &table {
+      Some(table) if !table.is_empty() => table[(v as usize).min(table.len() - 1)],
+      _ => v,
+    }
+  };
+  let max_input = data.par_iter().copied().max().unwrap_or(0);
+  let max_linear = (0..=max_input).map(linear).max().unwrap_or(0) as u32;
+  let white = rawimage.whitelevel.0.iter().copied().max().unwrap_or(0);
+  let d = white.max(max_linear).min(u16::MAX as u32) as f64;
+  let s = JXL_LOSSY_CURVE_SLOPE;
+  let codes: Vec<u16> = (0..=u16::MAX)
+    .map(|c| {
+      let y = c as f64 / u16::MAX as f64;
+      (d * (s * y + (1.0 - s) * y.powi(3))).round() as u16
+    })
+    .collect();
+  // Decision levels between adjacent codes, so each value gets the nearest code
+  let levels: Vec<f64> = codes.windows(2).map(|pair| (pair[0] as f64 + pair[1] as f64) / 2.0).collect();
+  let lut: Vec<u16> = (0..=max_input)
+    .map(|v| levels.partition_point(|level| *level < linear(v) as f64) as u16)
+    .collect();
+  rawimage.data = RawImageData::Integer(data.par_iter().map(|v| lut[*v as usize]).collect());
+  rawimage.linearization_table = Some(codes);
+  rawimage.bps = 16;
+}
+
+/// Pad CFA data on the right and bottom, so each interleave field of lossy JPEG XL
+/// data is a multiple of the tile size and tile seams don't cross colour fields.
+///
+/// The padding repeats the last pixels of the same CFA phase. It is outside of
+/// the active area written by `write_rawimage`.
+fn pad_jxl_fields(rawimage: &mut RawImage) {
+  let Some((rows, cols)) = jxl_interleave(rawimage) else {
+    return;
+  };
+  let (width, height, cpp) = (rawimage.width, rawimage.height, rawimage.cpp);
+  let padded_len = |len: usize, factor: usize| {
+    let field = len.div_ceil(factor);
+    field.next_multiple_of(jxl_tile_size(field)) * factor
+  };
+  let (padded_width, padded_height) = (padded_len(width, cols), padded_len(height, rows));
+  if (padded_width, padded_height) == (width, height) {
+    return;
+  }
+  // Source indices within the image for the padded indices, with the same phase
+  let sources = |padded_len: usize, len: usize, factor: usize| -> Vec<usize> {
+    (0..padded_len)
+      .map(|i| if i < len { i } else { i - factor * ((i - len) / factor + 1) })
+      .collect()
+  };
+  let (xs, ys) = (sources(padded_width, width, cols), sources(padded_height, height, rows));
+  fn pad<T: Copy>(data: &[T], width: usize, cpp: usize, xs: &[usize], ys: &[usize]) -> Vec<T> {
+    let mut padded = Vec::with_capacity(xs.len() * ys.len() * cpp);
+    for y in ys {
+      let row = &data[y * width * cpp..][..width * cpp];
+      for x in xs {
+        padded.extend_from_slice(&row[x * cpp..][..cpp]);
+      }
+    }
+    padded
+  }
+  rawimage.data = match &rawimage.data {
+    RawImageData::Integer(data) => RawImageData::Integer(pad(data, width, cpp, &xs, &ys)),
+    RawImageData::Float(data) => RawImageData::Float(pad(data, width, cpp, &xs, &ys)),
+  };
+  // The mask must have the size of the image data, the padding is transparent
+  if let Some(mask) = &mut rawimage.transparency_mask
+    && let Err(err) = mask.pad(Dim2::new(padded_width, padded_height))
+  {
+    log::warn!("Transparency mask is dropped: {}", err);
+    rawimage.transparency_mask = None;
+  }
+  debug!("Pad {}x{} to {}x{} for JPEG XL fields", width, height, padded_width, padded_height);
+  rawimage.width = padded_width;
+  rawimage.height = padded_height;
 }
 
 /// DNG requires the WB values to be the reciprocal
@@ -676,21 +1030,11 @@ fn wbcoeff_to_tiff_value(rawimage: &RawImage) -> Vec<Rational> {
         1 => {
           vec![Rational::new(1, 1)]
         }
-        3 => {
-          let mut values = Vec::with_capacity(3);
-          values.push(Rational::new_f32(1.0 / wb[0], 100000));
-          values.push(Rational::new_f32(1.0 / wb[1], 100000));
-          values.push(Rational::new_f32(1.0 / wb[2], 100000));
-          values
-        }
+        3 | 4 => wb[..rawimage.cpp].iter().map(|x| Rational::new_f32(1.0 / x, 100000)).collect(),
         _ => todo!(),
       }
     }
   }
-}
-
-fn matrix_to_tiff_value(xyz_to_cam: &[f32], d: i32) -> Vec<SRational> {
-  xyz_to_cam.iter().map(|a| SRational::new((a * d as f32) as i32, d)).collect()
 }
 
 /// Compress RAW image with LJPEG-92
@@ -782,6 +1126,213 @@ where
   Ok(())
 }
 
+/// Compress image with lossy JPEG
+///
+/// Data is split into multiple tiles, each tile is compressed seperately.
+/// The image must hold 8 bit samples with one (grayscale) or three (RGB) planes.
+fn dng_put_raw_lossy_jpeg<W>(subframe: &mut SubFrameWriter<W>, rawimage: &RawImage, quality: u8) -> Result<()>
+where
+  W: Seek + Write,
+{
+  let tile_w = 256;
+  let tile_h = 256;
+
+  let color_type = match rawimage.cpp {
+    1 => ExtendedColorType::L8,
+    3 => ExtendedColorType::Rgb8,
+    cpp => {
+      return Err(DngError::General(format!(
+        "Lossy JPEG compression requires 1 or 3 samples per pixel, got {}",
+        cpp
+      )));
+    }
+  };
+  let RawImageData::Integer(ref data) = rawimage.data else {
+    return Err(DngError::General("Lossy JPEG compression requires 8 bit integer data".into()));
+  };
+
+  let tiler = ImageTiler::new(data, rawimage.width, rawimage.height, rawimage.cpp, tile_w, tile_h);
+  let jpeg_data: Vec<Vec<u8>> = (0..tiler.tile_count())
+    .into_par_iter()
+    .map(|idx| {
+      let tile: Vec<u8> = tiler.build_tile(idx).into_iter().map(|v| v as u8).collect();
+      let mut buf = Vec::new();
+      JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100))
+        .encode(&tile, tile_w as u32, tile_h as u32, color_type)
+        .map_err(|e| DngError::General(format!("Lossy JPEG encoding failed: {}", e)))?;
+      Ok(buf)
+    })
+    .collect::<Result<Vec<_>>>()?;
+
+  let mut tile_offsets: Vec<u32> = Vec::new();
+  let mut tile_sizes: Vec<u32> = Vec::new();
+
+  for tile in jpeg_data.iter() {
+    let offs = subframe.writer.dng.write_data(tile)?;
+    tile_offsets.push(offs);
+    tile_sizes.push(tile.len() as u32);
+  }
+
+  subframe.ifd_mut().add_tag(TiffCommonTag::BitsPerSample, &vec![8_u16; rawimage.cpp]);
+  subframe.ifd_mut().add_tag(TiffCommonTag::SampleFormat, &vec![1_u16; rawimage.cpp]);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileOffsets, &tile_offsets);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileByteCounts, &tile_sizes);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileWidth, tile_w as u16);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileLength, tile_h as u16);
+
+  Ok(())
+}
+
+/// Compress image with JPEG XL
+///
+/// CFA data is interleaved into sub-images of the single colours. Data is split
+/// into tiles, each tile is compressed separately. Integer data is stored with
+/// 16 bits per sample, floating point data as half floats.
+fn dng_put_raw_jxl<W>(subframe: &mut SubFrameWriter<W>, rawimage: &RawImage, params: &JxlParams) -> Result<()>
+where
+  W: Seek + Write,
+{
+  let cpp = rawimage.cpp;
+  if cpp != 1 && cpp != 3 {
+    return Err(DngError::General(format!("JPEG XL compression requires 1 or 3 samples per pixel, got {}", cpp)));
+  }
+  let interleave = jxl_interleave(rawimage);
+  let lossless = params.is_lossless();
+  // Lossy CFA data is padded, so tiles of the field size cover whole fields
+  let (tile_w, tile_h) = match interleave {
+    Some((rows, cols)) if !lossless => (jxl_tile_size(rawimage.width / cols), jxl_tile_size(rawimage.height / rows)),
+    _ => (jxl_tile_size(rawimage.width), jxl_tile_size(rawimage.height)),
+  };
+  let settings = TileSettings {
+    distance: params.distance,
+    effort: params.effort as u32,
+    decode_speed: params.decode_speed as u32,
+    lossy_transfer: if jxl_stores_float(rawimage) {
+      LossyTransfer::Linear
+    } else {
+      LossyTransfer::Srgb
+    },
+  };
+  // Samples in stored order, as integers or half float bit patterns
+  let (samples, float) = match &rawimage.data {
+    RawImageData::Integer(data) => (data.clone(), false),
+    RawImageData::Float(data) => (data.par_iter().map(|v| half::f16::from_f32(*v).to_bits()).collect(), true),
+  };
+  let mut pixbuf = Pix2D::new_with(samples, rawimage.width * cpp, rawimage.height);
+  if let Some((rows, cols)) = interleave {
+    pixbuf = interleave_cols(&interleave_rows(&pixbuf, rows), cpp, cols);
+  }
+  debug!(
+    "JPEG XL compression: distance {}, effort {}, {}, tiles {}x{}, interleave {:?}",
+    params.distance,
+    params.effort,
+    if float { "half float" } else { "16 bit integer" },
+    tile_w,
+    tile_h,
+    interleave
+  );
+
+  let tiler = ImageTiler::new(&pixbuf.data, rawimage.width, rawimage.height, cpp, tile_w, tile_h);
+  let jxl_data: Vec<Vec<u8>> = (0..tiler.tile_count())
+    .into_par_iter()
+    .map(|idx| {
+      let tile = tiler.build_tile(idx);
+      let samples = if float { TileSamples::F16(&tile) } else { TileSamples::U16(&tile) };
+      jpegxl::encode_tile(samples, tile_w, tile_h, cpp, &settings).map_err(DngError::General)
+    })
+    .collect::<Result<Vec<_>>>()?;
+
+  let mut tile_offsets: Vec<u32> = Vec::new();
+  let mut tile_sizes: Vec<u32> = Vec::new();
+
+  for tile in jxl_data.iter() {
+    let offs = subframe.writer.dng.write_data(tile)?;
+    tile_offsets.push(offs);
+    tile_sizes.push(tile.len() as u32);
+  }
+
+  subframe.ifd_mut().add_tag(TiffCommonTag::BitsPerSample, &vec![16_u16; cpp]);
+  subframe
+    .ifd_mut()
+    .add_tag(TiffCommonTag::SampleFormat, &vec![if float { 3_u16 } else { 1_u16 }; cpp]);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileOffsets, &tile_offsets);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileByteCounts, &tile_sizes);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileWidth, tile_w as u32);
+  subframe.ifd_mut().add_tag(TiffCommonTag::TileLength, tile_h as u32);
+  if let Some((rows, cols)) = interleave {
+    subframe.ifd_mut().add_tag(DngTag::RowInterleaveFactor, rows as u16);
+    subframe.ifd_mut().add_tag(DngTag::ColumnInterleaveFactor, cols as u16);
+  }
+  subframe.ifd_mut().add_tag(DngTag::JXLDistance, params.distance);
+  subframe.ifd_mut().add_tag(DngTag::JXLEffort, params.effort as u32);
+  if !lossless {
+    subframe.ifd_mut().add_tag(DngTag::JXLDecodeSpeed, params.decode_speed as u32);
+  }
+
+  Ok(())
+}
+
+/// Rows per strip of mask IFDs
+const MASK_ROWS_PER_STRIP: usize = 256;
+
+/// Write the image data of `mask` to `dng` and its tags to `ifd`
+///
+/// The data is Deflate compressed without predictor. Integer masks are stored
+/// with 8 or 16 bits, floating point masks with 32 bits.
+fn write_mask_image<W>(dng: &mut TiffWriter<W>, ifd: &mut DirectoryWriter, mask: &MaskImage, photometric: PhotometricInterpretation) -> Result<()>
+where
+  W: Write + Seek,
+{
+  // Samples in little endian byte order, as the TIFF file
+  let (bps, sample_format, bytes): (u16, u16, Vec<u8>) = match &mask.data {
+    RawImageData::Integer(samples) if mask.bps == 8 => (8, 1, samples.iter().map(|v| *v as u8).collect()),
+    RawImageData::Integer(samples) => {
+      // Other bit depths are scaled to 16 bits, so opaque stays the maximum value
+      let max = ((1_u32 << mask.bps) - 1).max(1);
+      let scale = |v: u16| {
+        if mask.bps == 16 {
+          v
+        } else {
+          ((v as u32 * 65535 + max / 2) / max).min(65535) as u16
+        }
+      };
+      (16, 1, samples.iter().flat_map(|v| scale(*v).to_le_bytes()).collect())
+    }
+    RawImageData::Float(samples) => (32, 3, samples.iter().flat_map(|v| v.to_le_bytes()).collect()),
+  };
+  let row_bytes = mask.width * bps as usize / 8;
+  let strips: Vec<Vec<u8>> = bytes
+    .par_chunks((row_bytes * MASK_ROWS_PER_STRIP).max(1))
+    .map(zlib_compress)
+    .collect::<io::Result<_>>()?;
+  let mut strip_offsets = Vec::with_capacity(strips.len());
+  let mut strip_sizes = Vec::with_capacity(strips.len());
+  for strip in &strips {
+    strip_offsets.push(dng.write_data(strip)?);
+    strip_sizes.push(strip.len() as u32);
+  }
+
+  ifd.add_tag(TiffCommonTag::ImageWidth, mask.width as u32);
+  ifd.add_tag(TiffCommonTag::ImageLength, mask.height as u32);
+  ifd.add_tag(TiffCommonTag::SamplesPerPixel, 1_u16);
+  ifd.add_tag(TiffCommonTag::BitsPerSample, bps);
+  ifd.add_tag(TiffCommonTag::SampleFormat, sample_format);
+  ifd.add_tag(TiffCommonTag::PhotometricInt, photometric);
+  ifd.add_tag(TiffCommonTag::Compression, CompressionMethod::Deflate);
+  ifd.add_tag(TiffCommonTag::Predictor, 1_u16);
+  ifd.add_tag(TiffCommonTag::RowsPerStrip, MASK_ROWS_PER_STRIP.min(mask.height) as u32);
+  ifd.add_tag(TiffCommonTag::StripOffsets, &strip_offsets);
+  ifd.add_tag(TiffCommonTag::StripByteCounts, &strip_sizes);
+  Ok(())
+}
+
+/// Compress `data` into a zlib stream
+fn zlib_compress(data: &[u8]) -> io::Result<Vec<u8>> {
+  let mut encoder = libflate::zlib::Encoder::new(Vec::new())?;
+  encoder.write_all(data)?;
+  encoder.finish().into_result()
+}
+
 /// Write RAW uncompressed into DNG
 ///
 /// This uses unsigned 16 bit values for storage
@@ -835,7 +1386,8 @@ mod tests {
 
   use std::io::Cursor;
 
-  use crate::dng::DNG_VERSION_V1_4;
+  use crate::dng::{DNG_VERSION_V1_4, DNG_VERSION_V1_6};
+  use crate::dng::{DNG_VERSION_V1_7, DNG_VERSION_V1_7_1};
 
   use super::*;
 
@@ -848,12 +1400,12 @@ mod tests {
     #[cfg(target_endian = "little")]
     let expected_output = [
       73, 73, 42, 0, 36, 0, 0, 0, 1, 0, 0, 144, 7, 0, 4, 0, 0, 0, 48, 50, 50, 48, 0, 0, 0, 0, 0, 0, 84, 101, 115, 116, 0, 0, 0, 0, 4, 0, 59, 1, 2, 0, 5, 0, 0,
-      0, 28, 0, 0, 0, 105, 135, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 18, 198, 1, 0, 4, 0, 0, 0, 1, 6, 0, 0, 19, 198, 1, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+      0, 28, 0, 0, 0, 105, 135, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 18, 198, 1, 0, 4, 0, 0, 0, 1, 7, 1, 0, 19, 198, 1, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
     ];
     #[cfg(not(target_endian = "little"))]
     let expected_output = [
       77, 77, 0, 42, 0, 0, 0, 36, 0, 1, 144, 0, 0, 7, 0, 0, 0, 4, 48, 50, 50, 48, 0, 0, 0, 0, 0, 0, 84, 101, 115, 116, 0, 0, 0, 0, 0, 4, 1, 59, 0, 2, 0, 0, 0,
-      5, 0, 0, 0, 28, 135, 105, 0, 4, 0, 0, 0, 1, 0, 0, 0, 8, 198, 18, 0, 1, 0, 0, 0, 4, 0, 0, 6, 1, 198, 19, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0,
+      5, 0, 0, 0, 28, 135, 105, 0, 4, 0, 0, 0, 1, 0, 0, 0, 8, 198, 18, 0, 1, 0, 0, 0, 4, 0, 1, 7, 1, 198, 19, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0,
     ];
     assert_eq!(expected_output, buf.into_inner().as_slice());
     Ok(())
@@ -887,7 +1439,13 @@ mod tests {
     let mut buf = Cursor::new(Vec::new());
     let mut dng = DngWriter::new(&mut buf, max_backward_version)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(rawimage, cropmode, DngCompression::Uncompressed, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      rawimage,
+      cropmode,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     Ok(buf.into_inner())
@@ -899,7 +1457,13 @@ mod tests {
     let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
     dng.load_base_tags(rawimage)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(rawimage, CropMode::None, compression, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      rawimage,
+      CropMode::None,
+      compression,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     Ok(buf.into_inner())
@@ -970,6 +1534,87 @@ mod tests {
     Ok(())
   }
 
+  /// Synthetic 16x16 CFA image with an ActiveArea at (2, 2) and masked areas
+  /// above and left of it
+  fn synthetic_masked_rawimage() -> RawImage {
+    let mut rawimage = synthetic_rawimage(Some(Rect::new(Point::new(2, 2), Dim2::new(12, 12))));
+    rawimage.blackareas = vec![Rect::new(Point::new(2, 0), Dim2::new(12, 2)), Rect::new(Point::new(0, 2), Dim2::new(2, 12))];
+    rawimage
+  }
+
+  /// MaskedAreas of the DNG file `data`
+  fn read_masked_areas(data: &[u8]) -> TestResult<Option<Value>> {
+    use crate::formats::tiff::{GenericTiffReader, reader::TiffReader};
+
+    let tiff = GenericTiffReader::new_with_buffer(data, 0, 0, None)?;
+    Ok(
+      tiff
+        .find_first_ifd_with_tag(DngTag::MaskedAreas)
+        .and_then(|ifd| ifd.get_entry(DngTag::MaskedAreas))
+        .map(|entry| entry.value.clone()),
+    )
+  }
+
+  #[test]
+  fn masked_areas_are_written_in_tlbr_order() -> TestResult {
+    let data = write_synthetic_dng(&synthetic_masked_rawimage(), CropMode::ActiveArea, DNG_VERSION_V1_4)?;
+    assert_eq!(read_masked_areas(&data)?, Some(Value::Short(vec![0, 2, 2, 14, 2, 0, 14, 2])));
+    Ok(())
+  }
+
+  #[test]
+  fn masked_areas_require_an_active_area() -> TestResult {
+    let rawimage = synthetic_masked_rawimage();
+    // Without an ActiveArea, the masked pixels are part of the active image
+    let data = write_synthetic_dng(&rawimage, CropMode::None, DNG_VERSION_V1_4)?;
+    assert_eq!(read_masked_areas(&data)?, None);
+    // The ActiveArea requires DNG 1.1
+    let data = write_synthetic_dng(&rawimage, CropMode::Best, DNG_VERSION_V1_0)?;
+    assert_eq!(read_masked_areas(&data)?, None);
+    Ok(())
+  }
+
+  #[test]
+  fn invalid_masked_areas_are_not_written() -> TestResult {
+    let mut rawimage = synthetic_masked_rawimage();
+    for areas in [
+      // Overlaps the ActiveArea
+      vec![Rect::new(Point::zero(), Dim2::new(16, 3))],
+      // Overlap each other
+      vec![Rect::new(Point::zero(), Dim2::new(16, 2)), Rect::new(Point::new(0, 1), Dim2::new(2, 13))],
+    ] {
+      rawimage.blackareas = areas;
+      let data = write_synthetic_dng(&rawimage, CropMode::ActiveArea, DNG_VERSION_V1_4)?;
+      assert_eq!(read_masked_areas(&data)?, None, "{:?}", rawimage.blackareas);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn linear_dng_has_no_masked_areas() -> TestResult {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(
+      &synthetic_masked_rawimage(),
+      CropMode::ActiveArea,
+      DngCompression::Uncompressed,
+      DngPhotometricConversion::Linear,
+      &CompressionParams::default(),
+    )?;
+    frame.finalize()?;
+    dng.close()?;
+    assert_eq!(read_masked_areas(&buf.into_inner())?, None);
+    Ok(())
+  }
+
+  #[test]
+  fn masked_areas_value_is_long_for_large_coordinates() {
+    let area = |x: usize| Rect::new(Point::new(x, 0), Dim2::new(10, 2));
+    assert_eq!(masked_areas_value(&[area(65525)]), Value::Short(vec![0, 65525, 2, 65535]));
+    assert_eq!(masked_areas_value(&[area(65526)]), Value::Long(vec![0, 65526, 2, 65536]));
+  }
+
   /// Synthetic 16x16 CFA image with floating point data
   fn synthetic_rawimage_f32() -> RawImage {
     let mut rawimage = synthetic_rawimage(None);
@@ -989,7 +1634,13 @@ mod tests {
     let mut buf = Cursor::new(Vec::new());
     let mut dng = DngWriter::new(&mut buf, max_backward_version)?;
     let mut frame = dng.subframe(0);
-    frame.raw_image(rawimage, CropMode::None, compression, DngPhotometricConversion::Original, 1)?;
+    frame.raw_image(
+      rawimage,
+      CropMode::None,
+      compression,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    )?;
     frame.finalize()?;
     dng.close()?;
     let data = buf.into_inner();
@@ -1119,6 +1770,399 @@ mod tests {
     Ok(())
   }
 
+  /// Synthetic 16x16 LinearRaw image with `cpp` planes of floating point data in range 0.0 .. 1.0
+  fn synthetic_linear_f32(cpp: usize) -> RawImage {
+    let mut rawimage = synthetic_rawimage(None);
+    let samples = 16 * 16 * cpp;
+    rawimage.data = RawImageData::Float((0..samples).map(|i| i as f32 / samples as f32).collect());
+    rawimage.cpp = cpp;
+    rawimage.photometric = RawPhotometricInterpretation::LinearRaw;
+    rawimage.blacklevel = BlackLevel::zero(1, 1, cpp);
+    rawimage.whitelevel = WhiteLevel::new(vec![1; cpp]);
+    rawimage
+  }
+
+  /// Write `rawimage` lossy compressed, check the raw IFD and return the decoded image data, scaled to 0.0 .. 1.0
+  fn write_lossy(rawimage: &RawImage) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error>> {
+    use crate::formats::tiff::{GenericTiffReader, reader::TiffReader};
+
+    let data = write_synthetic_dng_compressed(rawimage, DngCompression::Lossy)?;
+    let (backward_version, _) = read_backward_version_and_active_area(&data)?;
+    assert_eq!(backward_version, DNG_VERSION_V1_4);
+    let tiff = GenericTiffReader::new_with_buffer(&data, 0, 0, None)?;
+    let raw_ifd = tiff.find_first_ifd_with_tag(DngTag::LinearizationTable).ok_or("LinearizationTable missing")?;
+    let value = |tag: TiffCommonTag| raw_ifd.get_entry(tag).map(|entry| entry.value.force_u16(0));
+    assert_eq!(value(TiffCommonTag::Compression), Some(CompressionMethod::LossyJPEG as u16));
+    assert_eq!(value(TiffCommonTag::PhotometricInt), Some(PhotometricInterpretation::LinearRaw as u16));
+    assert_eq!(value(TiffCommonTag::BitsPerSample), Some(8));
+    assert_eq!(raw_ifd.get_entry(DngTag::LinearizationTable).map(|entry| entry.value.count()), Some(256));
+    assert_eq!(tiff.root_ifd().get_entry(DngTag::AsShotNeutral).is_some(), rawimage.cpp > 1);
+
+    let source = crate::rawsource::RawSource::new_from_slice(&data);
+    let mut decoded = crate::get_decoder(&source)?.raw_image(&source, &crate::decoders::RawDecodeParams::default(), false)?;
+    assert_eq!(decoded.cpp, rawimage.cpp);
+    decoded.apply_scaling()?;
+    Ok(decoded.data.as_f32().into_owned())
+  }
+
+  /// Compare lossy compressed data, the step size of 8 bit codes is up to 1.2% of the white level
+  fn assert_lossy_eq(decoded: &[f32], expected: &[f32]) {
+    assert_eq!(decoded.len(), expected.len());
+    for (i, (d, e)) in decoded.iter().zip(expected).enumerate() {
+      assert!((d - e).abs() < 0.03, "sample {}: decoded {}, expected {}", i, d, e);
+    }
+  }
+
+  #[test]
+  fn lossy_rgb_roundtrip() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let rawimage = synthetic_linear_f32(3);
+    assert_lossy_eq(&write_lossy(&rawimage)?, &rawimage.data.as_f32());
+    Ok(())
+  }
+
+  #[test]
+  fn lossy_monochrome_roundtrip() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let rawimage = synthetic_linear_f32(1);
+    assert_lossy_eq(&write_lossy(&rawimage)?, &rawimage.data.as_f32());
+
+    // BlackIsZero is written as LinearRaw
+    let mut rawimage = synthetic_rawimage(None);
+    rawimage.photometric = RawPhotometricInterpretation::BlackIsZero;
+    rawimage.blacklevel = BlackLevel::new(&[256_u32], 1, 1, 1);
+    let expected: Vec<f32> = rawimage.data.as_f32().iter().map(|v| ((v - 256.0) / (4095.0 - 256.0)).max(0.0)).collect();
+    assert_lossy_eq(&write_lossy(&rawimage)?, &expected);
+    Ok(())
+  }
+
+  #[test]
+  fn lossy_applies_linearization_table() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut rawimage = synthetic_linear_f32(3);
+    rawimage.data = RawImageData::Integer((0..16 * 16 * 3).map(|i| (i * 5) as u16).collect());
+    rawimage.linearization_table = Some((0..4096_u32).map(|i| (i * i / 256) as u16).collect());
+    rawimage.whitelevel = WhiteLevel::new_bits(16, 3);
+    let expected: Vec<f32> = (0..16 * 16 * 3).map(|i| ((i * 5) * (i * 5) / 256) as f32 / 65535.0).collect();
+    assert_lossy_eq(&write_lossy(&rawimage)?, &expected);
+    Ok(())
+  }
+
+  #[test]
+  fn lossy_linearization_table_is_monotonic() {
+    let table = lossy_linearization_table();
+    assert_eq!(table.len(), 256);
+    assert_eq!((table[0], table[255]), (0, u16::MAX));
+    assert!(table.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // Each table value is encoded to its own code
+    let mut rawimage = synthetic_linear_f32(1);
+    rawimage.data = RawImageData::Float(table.iter().map(|v| *v as f32 / u16::MAX as f32).collect());
+    to_lossy_8bit(&mut rawimage).expect("lossy conversion");
+    assert_eq!(
+      rawimage.data.as_f32().iter().map(|v| *v as u16).collect::<Vec<_>>(),
+      (0..=255).collect::<Vec<u16>>()
+    );
+    assert_eq!(rawimage.linearization_table, Some(table));
+  }
+
+  #[test]
+  fn lossy_requires_linear_raw_and_dng_1_4() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    assert!(write_synthetic_dng_compressed(&synthetic_rawimage(None), DngCompression::Lossy).is_err());
+    assert!(write_synthetic_dng_compressed(&synthetic_linear_f32(4), DngCompression::Lossy).is_err());
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_1)?;
+    let mut frame = dng.subframe(0);
+    let result = frame.raw_image(
+      &synthetic_linear_f32(3),
+      CropMode::None,
+      DngCompression::Lossy,
+      DngPhotometricConversion::Original,
+      &CompressionParams::default(),
+    );
+    assert!(result.is_err());
+    Ok(())
+  }
+
+  type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+  const XTRANS: &str = "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG";
+
+  /// Synthetic `width` x `height` CFA image of `pattern` with 12 bit data, `sample` gives the value of a pixel
+  fn synthetic_cfa(pattern: &str, colors: &str, width: usize, height: usize, sample: impl Fn(usize, usize) -> u16) -> RawImage {
+    use crate::{cfa::PlaneColor, rawimage::CFAConfig};
+
+    let mut camera = Camera::new();
+    camera.cfa = CFA::new(pattern);
+    camera.plane_color = PlaneColor::new(colors);
+    let pixels: Vec<u16> = (0..width * height).map(|i| sample(i % width, i / width)).collect();
+    let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+    let mut rawimage = RawImage::new(
+      camera,
+      PixU16::new_with(pixels, width, height),
+      1,
+      [1.0, 1.0, 1.0, 1.0],
+      photometric,
+      Some(BlackLevel::new(&[0_u32], 1, 1, 1)),
+      Some(WhiteLevel::new_bits(12, 1)),
+      false,
+    );
+    rawimage.bps = 12;
+    rawimage
+  }
+
+  /// Noisy 12 bit samples, every value is likely to differ from its neighbours
+  fn noise(x: usize, y: usize) -> u16 {
+    ((x * 7919 + y * 104729) % 4096) as u16
+  }
+
+  /// Synthetic `width` x `height` LinearRaw image with `cpp` planes of 16 bit data
+  fn synthetic_linear_u16(cpp: usize, width: usize, height: usize) -> RawImage {
+    let mut rawimage = synthetic_linear_f32(cpp);
+    rawimage.width = width;
+    rawimage.height = height;
+    rawimage.data = RawImageData::Integer((0..width * height * cpp).map(|i| ((i * 7919) % 65536) as u16).collect());
+    rawimage.whitelevel = WhiteLevel::new_bits(16, cpp);
+    rawimage
+  }
+
+  /// Write `rawimage` with JPEG XL compression
+  fn write_jxl(rawimage: &RawImage, jxl: JxlParams, max_backward_version: DngVersionNumber) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, max_backward_version)?;
+    dng.load_base_tags(rawimage)?;
+    let mut frame = dng.subframe(0);
+    let params = CompressionParams { jxl, ..Default::default() };
+    frame.raw_image(rawimage, CropMode::None, DngCompression::JpegXl, DngPhotometricConversion::Original, &params)?;
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  fn decode_dng(data: &[u8]) -> TestResult<RawImage> {
+    let source = crate::rawsource::RawSource::new_from_slice(data);
+    Ok(crate::get_decoder(&source)?.raw_image(&source, &crate::decoders::RawDecodeParams::default(), false)?)
+  }
+
+  fn integers(data: &RawImageData) -> &[u16] {
+    match data {
+      RawImageData::Integer(samples) => samples,
+      RawImageData::Float(_) => panic!("expected integer data"),
+    }
+  }
+
+  /// Values of the raw IFD tags, None if the tag is missing
+  fn raw_ifd_values<const N: usize>(data: &[u8], tags: [u16; N]) -> TestResult<[Option<f32>; N]> {
+    use crate::formats::tiff::{GenericTiffReader, reader::TiffReader};
+
+    let tiff = GenericTiffReader::new_with_buffer(data, 0, 0, None)?;
+    let raw_ifd = tiff.find_first_ifd_with_tag(TiffCommonTag::TileOffsets).ok_or("raw IFD missing")?;
+    Ok(tags.map(|tag| raw_ifd.get_entry(tag).map(|entry| entry.value.force_f32(0))))
+  }
+
+  #[test]
+  fn jxl_lossless_cfa_roundtrip() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    // Image sizes are not divisible by the pattern size, so the interleave fields differ in size
+    for (pattern, colors, width, height) in [("RGGB", "RGB", 37, 23), ("CYGM", "CYGM", 36, 25), (XTRANS, "RGB", 41, 29)] {
+      let rawimage = synthetic_cfa(pattern, colors, width, height, noise);
+      let data = write_jxl(&rawimage, JxlParams::default(), DNG_VERSION_V1_7_1)?;
+      let (backward_version, _) = read_backward_version_and_active_area(&data)?;
+      assert_eq!(backward_version, DNG_VERSION_V1_7_1);
+      let cfa = CFA::new(pattern);
+      let tags = [
+        TiffCommonTag::Compression as u16,
+        DngTag::RowInterleaveFactor as u16,
+        DngTag::ColumnInterleaveFactor as u16,
+        TiffCommonTag::BitsPerSample as u16,
+        TiffCommonTag::SampleFormat as u16,
+        DngTag::JXLDistance as u16,
+        DngTag::JXLEffort as u16,
+        DngTag::JXLDecodeSpeed as u16,
+      ];
+      assert_eq!(
+        raw_ifd_values(&data, tags)?,
+        [
+          Some(52546.0),
+          Some(cfa.height as f32),
+          Some(cfa.width as f32),
+          Some(16.0),
+          Some(1.0),
+          Some(0.0),
+          Some(7.0),
+          None
+        ],
+        "{}",
+        pattern
+      );
+      let decoded = decode_dng(&data)?;
+      assert_eq!((decoded.width, decoded.height), (width, height));
+      assert_eq!(integers(&decoded.data), integers(&rawimage.data), "{}", pattern);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_lossless_linear_raw_roundtrip() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    for cpp in [1, 3] {
+      let rawimage = synthetic_linear_u16(cpp, 35, 19);
+      let data = write_jxl(&rawimage, JxlParams::default(), DNG_VERSION_V1_7)?;
+      let (backward_version, _) = read_backward_version_and_active_area(&data)?;
+      assert_eq!(backward_version, DNG_VERSION_V1_7);
+      let tags = [DngTag::RowInterleaveFactor as u16, DngTag::ColumnInterleaveFactor as u16];
+      assert_eq!(raw_ifd_values(&data, tags)?, [None, None]);
+      let decoded = decode_dng(&data)?;
+      assert_eq!(decoded.cpp, cpp);
+      assert_eq!(integers(&decoded.data), integers(&rawimage.data));
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_lossless_floats() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    // jxl-oxide decodes half float zeros and subnormals wrong (see JpegXLDecompressor),
+    // so only normal values are used
+    let mut rawimage = synthetic_linear_f32(3);
+    rawimage.data = RawImageData::Float((1..=16 * 16 * 3).map(|i| i as f32 / 800.0).collect());
+    let data = write_jxl(&rawimage, JxlParams::default(), DNG_VERSION_V1_7)?;
+    let tags = [TiffCommonTag::BitsPerSample as u16, TiffCommonTag::SampleFormat as u16];
+    assert_eq!(raw_ifd_values(&data, tags)?, [Some(16.0), Some(3.0)]);
+    let decoded = decode_dng(&data)?;
+    let expected: Vec<f32> = rawimage.data.as_f32().iter().map(|v| half::f16::from_f32(*v).to_f32()).collect();
+    match decoded.data {
+      RawImageData::Float(samples) => assert_eq!(samples, expected),
+      RawImageData::Integer(_) => panic!("expected float data"),
+    }
+
+    // Floats derived from integer data are stored as 16 bit integers
+    rawimage.scaled_from_integer = true;
+    let data = write_jxl(&rawimage, JxlParams::default(), DNG_VERSION_V1_7)?;
+    assert_eq!(raw_ifd_values(&data, tags)?, [Some(16.0), Some(1.0)]);
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_lossy_cfa() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    let params = JxlParams {
+      distance: 1.0,
+      ..Default::default()
+    };
+    // Smooth gradients with a different level for each CFA phase, so mixed up
+    // phases are detected. The two left columns are below the black level.
+    let mut rawimage = synthetic_cfa("GRBG", "RGB", 30, 18, |x, y| {
+      if x < 2 {
+        200
+      } else {
+        (600 + 700 * (x % 2 + 2 * (y % 2)) + 30 * x + 20 * y) as u16
+      }
+    });
+    rawimage.blacklevel = BlackLevel::new(&[256_u32], 1, 1, 1);
+    let data = write_jxl(&rawimage, params, DNG_VERSION_V1_7_1)?;
+    let tags = [DngTag::JXLDistance as u16, DngTag::JXLDecodeSpeed as u16, TiffCommonTag::BitsPerSample as u16];
+    assert_eq!(raw_ifd_values(&data, tags)?, [Some(1.0), Some(4.0), Some(16.0)]);
+
+    let mut decoded = decode_dng(&data)?;
+    // Each interleave field is padded to the tile size (16), the active area excludes the padding
+    assert_eq!((decoded.width, decoded.height), (32, 32));
+    assert_eq!(decoded.active_area, Some(Rect::new(Point::new(0, 0), Dim2::new(30, 18))));
+    assert_eq!(decoded.camera.cfa.to_string(), "GRBG");
+    assert_eq!(decoded.blacklevel.levels, rawimage.blacklevel.levels);
+    assert_eq!(decoded.whitelevel, rawimage.whitelevel);
+    let table = decoded.linearization_table.clone().ok_or("LinearizationTable missing")?;
+    assert_eq!(table.len(), 65536);
+    // Values below the black level are kept
+    let below_black = table[integers(&decoded.data)[decoded.width] as usize];
+    assert!((180..=220).contains(&below_black), "below black: {}", below_black);
+
+    decoded.apply_scaling()?;
+    let mut expected = rawimage.clone();
+    expected.apply_scaling()?;
+    let (decoded, expected) = (decoded.data.as_f32(), expected.data.as_f32());
+    let mut sum = 0.0;
+    for y in 0..18 {
+      for x in 0..30 {
+        let (d, e) = (decoded[y * 32 + x], expected[y * 30 + x]);
+        // Errors are larger next to the edge of the left columns
+        assert!((d - e).abs() < 0.06, "pixel {}x{}: decoded {}, expected {}", x, y, d, e);
+        sum += (d - e).abs();
+      }
+    }
+    let mean = sum / (30 * 18) as f32;
+    assert!(mean < 0.01, "mean error {}", mean);
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_lossy_linear_raw() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    let params = JxlParams {
+      distance: 1.0,
+      ..Default::default()
+    };
+    // Integer data with a LinearizationTable, which is composed into the lossy table
+    let mut rawimage = synthetic_linear_u16(3, 32, 16);
+    rawimage.data = RawImageData::Integer((0..32 * 16 * 3).map(|i| ((i / 3) % 32 * 100 + (i / 96) * 50) as u16).collect());
+    rawimage.linearization_table = Some((0..4096_u32).map(|i| (i * i / 256) as u16).collect());
+    let data = write_jxl(&rawimage, params, DNG_VERSION_V1_7)?;
+    let mut decoded = decode_dng(&data)?;
+    assert_eq!(decoded.linearization_table.as_ref().map(Vec::len), Some(65536));
+    decoded.apply_scaling()?;
+    let mut expected = rawimage.clone();
+    expected.apply_scaling()?;
+    for (d, e) in decoded.data.as_f32().iter().zip(expected.data.as_f32().iter()) {
+      assert!((d - e).abs() < 0.02, "decoded {}, expected {}", d, e);
+    }
+
+    // Floats are stored as half floats with linear transfer, values above 1.0 are kept
+    let mut rawimage = synthetic_linear_f32(3);
+    rawimage.data = RawImageData::Float(rawimage.data.as_f32().iter().map(|v| v * 1000.0).collect());
+    rawimage.whitelevel = WhiteLevel::new(vec![1000; 3]);
+    let data = write_jxl(&rawimage, params, DNG_VERSION_V1_7)?;
+    let tags = [TiffCommonTag::SampleFormat as u16, DngTag::JXLDecodeSpeed as u16];
+    assert_eq!(raw_ifd_values(&data, tags)?, [Some(3.0), Some(4.0)]);
+    let decoded = decode_dng(&data)?;
+    assert!(matches!(decoded.data, RawImageData::Float(_)));
+    for (d, e) in decoded.data.as_f32().iter().zip(rawimage.data.as_f32().iter()) {
+      assert!((d - e).abs() < 20.0, "decoded {}, expected {}", d, e);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_requires_dng_1_7() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    let linear = synthetic_linear_u16(1, 16, 16);
+    let cfa = synthetic_cfa("RGGB", "RGB", 16, 16, noise);
+    assert!(write_jxl(&linear, JxlParams::default(), DNG_VERSION_V1_6).is_err());
+    assert!(write_jxl(&linear, JxlParams::default(), DNG_VERSION_V1_7).is_ok());
+    // CFA data needs ColumnInterleaveFactor
+    assert!(write_jxl(&cfa, JxlParams::default(), DNG_VERSION_V1_7).is_err());
+    assert!(write_jxl(&cfa, JxlParams::default(), DNG_VERSION_V1_7_1).is_ok());
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_tile_size_splits_evenly() {
+    assert_eq!(jxl_tile_size(16), 16);
+    assert_eq!(jxl_tile_size(1000), 1008);
+    assert_eq!(jxl_tile_size(1024), 1024);
+    assert_eq!(jxl_tile_size(1500), 752);
+    assert_eq!(jxl_tile_size(6000), 1008);
+  }
+
   #[test]
   fn max_backward_version_is_clamped_to_dng_version() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut buf = Cursor::new(Vec::new());
@@ -1147,12 +2191,11 @@ mod tests {
     assert!(DngVersionNumber::from([1, 1, 0, 0]) < DngVersionNumber::from([1, 1, 0, 1]));
   }
 
-  #[cfg(feature = "rawdb")]
+  #[cfg(feature = "rawdb-tests")]
   #[test]
   fn convert_canon_cr3_to_dng() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::{
       decoders::RawDecodeParams,
-      devtools::rawdb::{get_rawdb_cache, rawdb_ensure_file},
       dng::{DNG_VERSION_V1_4, PREVIEW_JPEG_QUALITY},
       rawsource::RawSource,
     };
@@ -1161,8 +2204,7 @@ mod tests {
       io::{BufReader, BufWriter},
     };
 
-    let rawdb_cache = get_rawdb_cache();
-    let raw_file = rawdb_ensure_file(&rawdb_cache, "Canon", "EOS R6", "raw_modes/Canon EOS R6_RAW_ISO_100_nocrop_nodual.CR3")?;
+    let raw_file = crate::rawdb::sample("Canon", "EOS R6", "raw_modes/Canon EOS R6_RAW_ISO_100_nocrop_nodual.CR3")?;
 
     let raw_source = RawSource::new(&raw_file)?;
     let orig_file = File::open(&raw_file).expect("File missing");
@@ -1188,7 +2230,10 @@ mod tests {
       CropMode::Best,
       DngCompression::Lossless,
       DngPhotometricConversion::Original,
-      predictor,
+      &CompressionParams {
+        ljpeg92_predictor: predictor,
+        ..Default::default()
+      },
     )?;
     raw.finalize()?;
     dng.thumbnail(&full_image)?;
@@ -1209,6 +2254,67 @@ mod tests {
 
     dng.close()?;
 
+    Ok(())
+  }
+
+  /// Mask of `width` x `height` pixels with the sample index as value
+  fn index_mask(width: usize, height: usize) -> MaskImage {
+    MaskImage::new(width, height, 16, RawImageData::Integer((0..(width * height) as u16).collect()))
+  }
+
+  /// Write `rawimage` uncompressed with `cropmode` and `conversion`
+  fn write_converted(rawimage: &RawImage, cropmode: CropMode, conversion: DngPhotometricConversion) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(rawimage)?;
+    let mut frame = dng.subframe(0);
+    frame.raw_image(rawimage, cropmode, DngCompression::Uncompressed, conversion, &CompressionParams::default())?;
+    frame.finalize()?;
+    dng.close()?;
+    Ok(buf.into_inner())
+  }
+
+  #[test]
+  fn masks_follow_the_written_image() -> TestResult {
+    use crate::mask::SemanticMask;
+
+    let mut rawimage = synthetic_cfa("RGGB", "RGB", 30, 18, |x, y| (600 + 30 * x + 20 * y) as u16);
+    rawimage.transparency_mask = Some(index_mask(30, 18));
+    let semantic = SemanticMask {
+      name: "sky".into(),
+      instance_id: None,
+      sub_area: None,
+      image: index_mask(13, 7),
+    };
+    rawimage.semantic_masks = vec![semantic.clone()];
+
+    // Lossy JPEG XL pads CFA data to 32x32, the padding of the mask is transparent
+    if jpegxl::libjxl_available_for_tests() {
+      let params = JxlParams {
+        distance: 1.0,
+        ..Default::default()
+      };
+      let decoded = decode_dng(&write_jxl(&rawimage, params, DNG_VERSION_V1_7_1)?)?;
+      let mut expected = index_mask(30, 18);
+      expected.pad(Dim2::new(32, 32))?;
+      assert_eq!((decoded.width, decoded.height), (32, 32));
+      assert_eq!(decoded.transparency_mask, Some(expected));
+      assert_eq!(decoded.semantic_masks, std::slice::from_ref(&semantic));
+    }
+
+    // The linear conversion crops the image data to the ActiveArea, which stays the field of view
+    rawimage.active_area = Some(Rect::new(Point::new(2, 2), Dim2::new(26, 14)));
+    let decoded = decode_dng(&write_converted(&rawimage, CropMode::Best, DngPhotometricConversion::Linear)?)?;
+    let mut expected = index_mask(30, 18);
+    expected.crop(Rect::new(Point::new(2, 2), Dim2::new(26, 14)))?;
+    assert_eq!((decoded.width, decoded.height), (26, 14));
+    assert_eq!(decoded.transparency_mask, Some(expected));
+    assert_eq!(decoded.semantic_masks, [semantic]);
+
+    // Without the ActiveArea, the field of view of the semantic masks changes
+    let decoded = decode_dng(&write_converted(&rawimage, CropMode::None, DngPhotometricConversion::Original)?)?;
+    assert_eq!(decoded.transparency_mask, Some(index_mask(30, 18)));
+    assert!(decoded.semantic_masks.is_empty());
     Ok(())
   }
 }

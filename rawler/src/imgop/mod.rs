@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: LGPL-2.1
 // Copyright 2021 Daniel Vogelbacher <daniel@chaospixel.com>
 
+pub mod blacklevel;
 pub mod chromatic_adaption;
 pub mod cielab;
+pub mod color;
 pub mod develop;
 pub mod fuji_rotate;
 pub mod gamma;
+pub mod hsv;
+pub mod icc;
 pub mod math;
 pub mod matrix;
 pub mod raw;
+pub mod render;
 pub mod sensor;
 pub mod spline;
 pub mod srgb;
@@ -60,8 +65,9 @@ impl Dim2 {
     Self { w, h }
   }
 
+  /// The area has no pixels: its width or height is zero
   pub fn is_empty(&self) -> bool {
-    self.w == 0 && self.h == 0
+    self.w == 0 || self.h == 0
   }
 }
 
@@ -125,6 +131,18 @@ impl Rect {
     Self { p, d }
   }
 
+  /// Position of the center of pixel (`x`, `y`) relative to the rectangle,
+  /// in fractions of its width and height: 0.0 is the left or top edge, 1.0
+  /// the right or bottom edge, positions outside of the rectangle are below
+  /// 0.0 or above 1.0
+  #[inline]
+  pub fn relative_position(&self, x: usize, y: usize) -> (f32, f32) {
+    (
+      (x as f32 + 0.5 - self.p.x as f32) / self.d.w.max(1) as f32,
+      (y as f32 + 0.5 - self.p.y as f32) / self.d.h.max(1) as f32,
+    )
+  }
+
   // left, top, right, bottom
   pub fn new_with_points(p1: Point, p2: Point) -> Self {
     assert!(p1.x <= p2.x);
@@ -147,6 +165,7 @@ impl Rect {
     Self::new_with_points(Point::new(rect[1], rect[0]), Point::new(rect[3], rect[2]))
   }
 
+  /// The rectangle has no pixels: its width or height is zero
   pub fn is_empty(&self) -> bool {
     self.d.is_empty()
   }
@@ -337,6 +356,23 @@ pub fn convert_from_f32_scaled_u16(input: &[f32], black: u16, white: u16) -> Vec
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn relative_position_in_rect() {
+    let rect = Rect::new(Point::new(2, 1), Dim2::new(4, 2));
+    assert_eq!(rect.relative_position(2, 1), (0.125, 0.25));
+    assert_eq!(rect.relative_position(5, 2), (0.875, 0.75));
+    // Pixels outside of the rectangle
+    assert_eq!(rect.relative_position(0, 3), (-0.375, 1.25));
+  }
+
+  #[test]
+  fn empty_rect() {
+    assert!(Rect::new(Point::new(2, 1), Dim2::new(0, 0)).is_empty());
+    assert!(Rect::new(Point::new(2, 1), Dim2::new(0, 3)).is_empty());
+    assert!(Rect::new(Point::new(2, 1), Dim2::new(4, 0)).is_empty());
+    assert!(!Rect::new(Point::new(2, 1), Dim2::new(1, 1)).is_empty());
+  }
 
   #[test]
   fn rect_from_points() -> std::result::Result<(), Box<dyn std::error::Error>> {

@@ -24,6 +24,17 @@ for example `./dnglab_linux_x64 convert IMG_1234.CR2 IMG_1234.dng`.
 Windows is not officially supported, but the release assets contains a **dnglab-win-x64_vx.x.x.zip**
 file with pre-built Windows binary. Please be aware that this build is untested.
 
+### JPEG XL compression
+
+JPEG XL compression (`-c jxl` or the profile `builtin_jxl`) requires libjxl 0.11 or later,
+which is loaded at runtime. Without it, all other features work as usual.
+
+ * Linux: install the libjxl package of your distribution, e.g. `libjxl0.11` on Debian 13 (trixie).
+ * macOS: install `jpeg-xl` with Homebrew.
+ * Windows: place `jxl.dll` and the DLLs it depends on next to `dnglab.exe` or in a directory of `PATH`.
+
+To use a specific library file, set the environment variable `RAWLER_LIBJXL` to its path.
+
 ## Build from source
 Dnglab is written in Rust, so you can compile it by your own on your target machine.
 You need the Rust toolchain installed on your machine, see https://rustup.rs/ for that.
@@ -86,6 +97,8 @@ For a list of supported cameras please see [SUPPORTED_CAMERAS.md](SUPPORTED_CAME
 ### Supported DNG features
 
  * DNG lossless compression (LJPEG-92)
+ * DNG lossy compression (JPEG, DNG 1.4), the raw data is demosaiced and stored as 8 bit
+ * DNG JPEG XL compression (DNG 1.7.1), lossless or lossy, for CFA and demosaiced data
 
 ## Command line help
 
@@ -107,7 +120,7 @@ OPTIONS:
             Set the artist tag
 
     -c, --compression <compression>
-            Compression for raw image [default: lossless] [possible values: lossless, uncompressed]
+            Compression for raw image [default: lossless] [possible values: lossless, lossy, jxl, uncompressed]
 
         --crop <crop>
             DNG default crop [default: best] [possible values: best, activearea, none]
@@ -133,8 +146,20 @@ OPTIONS:
         --image-index <index>
             Select a specific image index (or 'all') if file is a image container [default: 0]
 
+        --jxl-decode-speed <speed>
+            JPEG XL decoding speed for lossy compression (1-4) [default: 4]
+
+        --jxl-distance <distance>
+            JPEG XL distance (0-25), 0 is lossless [default: 0]
+
+        --jxl-effort <effort>
+            JPEG XL encoder effort (1-9) [default: 7]
+
         --ljpeg92-predictor <predictor>
             LJPEG-92 predictor [default: 1] [possible values: 1, 2, 3, 4, 5, 6, 7]
+
+        --lossy-jpeg-quality <quality>
+            JPEG quality for lossy compression (1-100) [default: 94]
 
     -r, --recursive
             Process input directory recursive
@@ -156,6 +181,7 @@ ARGS:
     <FILE>    Input file
 
 OPTIONS:
+        --camera-profiles       Write camera profiles to STDOUT (plain text, JSON or YAML)
     -d                          turns on debugging mode
         --full-pixel            Write uncompressed full pixel data to STDOUT
     -h, --help                  Print help information
@@ -198,6 +224,39 @@ The output is:
   "cfa_layout": 1
 }
 ```
+
+With **--camera-profiles**, analyze shows the camera profiles used for color
+processing: the profiles of a DNG file, or the color matrices of the camera
+definition for other formats. The output is plain text, or JSON/YAML with
+**--json** or **--yaml**. Large tables (HueSatMap, LookTable, RGBTables, ...)
+are summarized by their dimensions.
+
+````
+$ dnglab analyze --camera-profiles sample.dng
+File:                       sample.dng
+AnalogBalance:              [ 1.3995  1.0000  2.6773 ]
+CameraCalibrationSignature: com.adobe
+...
+
+Camera profile 1 of 1 (primary, as shot)
+  Name:                  Adobe Standard
+  Calibration signature: com.adobe
+  Embed policy:          Allow copying
+  Color planes:          3
+  Slot 1: A (2850 K)
+    ColorMatrix1 (XYZ → camera, 3 × 3)
+      ⎡  0.7234  -0.1413  -0.0600 ⎤
+      ⎢ -0.3631   1.1150   0.2850 ⎥
+      ⎣ -0.0382   0.1335   0.6437 ⎦
+    ForwardMatrix1 (camera → XYZ D50, 3 × 3)
+      ⎡  0.7868   0.0092   0.1683 ⎤
+      ⎢  0.2291   0.8615  -0.0906 ⎥
+      ⎣  0.0027  -0.4752   1.2976 ⎦
+    ProfileHueSatMapData1: 90 × 30 × 1, Linear
+  Slot 2: D65 (6500 K)
+    ...
+  LookTable: 36 × 8 × 16, Linear
+````
 
 ### extract subcommand
 

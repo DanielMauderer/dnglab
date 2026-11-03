@@ -6,7 +6,7 @@ use crate::CFA;
 use crate::RawlerError;
 use crate::Result;
 use crate::cfa::PlaneColor;
-use crate::imgop::xyz::FlatColorMatrix;
+use crate::imgop::matrix::FlatMatrix;
 use crate::imgop::xyz::Illuminant;
 
 use std::collections::HashMap;
@@ -31,8 +31,9 @@ pub struct Camera {
   pub blacklevel: Option<Vec<u32>>,
   pub blackareah: Option<(usize, usize)>,
   pub blackareav: Option<(usize, usize)>,
-  pub xyz_to_cam: [[f32; 3]; 4],
-  pub color_matrix: HashMap<Illuminant, FlatColorMatrix>,
+  pub color_matrix: HashMap<Illuminant, FlatMatrix>,
+  /// Reduction matrices (3 x color planes) for cameras with more than three color planes
+  pub reduction_matrix: HashMap<Illuminant, FlatMatrix>,
   pub cfa: CFA,
   pub plane_color: PlaneColor,
   // Active area relative to sensor size
@@ -56,6 +57,15 @@ pub struct DefaultScale(pub [[u32; 2]; 2]);
 impl Default for DefaultScale {
   fn default() -> Self {
     Self([[1, 1], [1, 1]])
+  }
+}
+
+impl DefaultScale {
+  /// Pixel aspect ratio (width / height), 1.0 for an invalid scale
+  pub fn pixel_aspect_ratio(&self) -> f64 {
+    let [[h_n, h_d], [v_n, v_d]] = self.0;
+    let aspect = (h_n as f64 / h_d as f64) / (v_n as f64 / v_d as f64);
+    if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 }
   }
 }
 
@@ -169,6 +179,27 @@ impl Camera {
           }
           assert!(!self.color_matrix.is_empty());
         }
+        "reduction_matrix" => {
+          if let Some(reduction_matrix) = val.as_table() {
+            for (illu_str, matrix) in reduction_matrix.into_iter() {
+              let illu = Illuminant::new_from_str(illu_str).expect("invalid illuminant string in reduction_matrix");
+              let matrix: FlatMatrix = matrix
+                .as_array()
+                .expect("reduction matrix must be array")
+                .iter()
+                .map(|a| a.as_float().expect("reduction matrix values must be float") as f32)
+                .collect();
+              assert!(
+                matrix.len().is_multiple_of(3) && matrix.len() > 9,
+                "reduction matrix for {} must have 3 rows and more than 3 columns",
+                self.clean_model
+              );
+              self.reduction_matrix.insert(illu, matrix);
+            }
+          } else {
+            eprintln!("Invalid reduction matrix spec for {}", self.clean_model);
+          }
+        }
         n @ "active_area" => {
           let crop_vals = val.as_array().unwrap_or_else(|| panic!("{} must be an array", n));
           let mut crop = [0, 0, 0, 0];
@@ -267,8 +298,8 @@ impl Camera {
       blacklevel: None,
       blackareah: None,
       blackareav: None,
-      xyz_to_cam: [[0.0; 3]; 4],
       color_matrix: HashMap::new(),
+      reduction_matrix: HashMap::new(),
       cfa: CFA::new(""),
       plane_color: PlaneColor::default(),
       active_area: None,
@@ -318,5 +349,35 @@ impl CameraLookup {
   /// For unknown cameras, this is the generic definition.
   pub(crate) fn metadata(&self) -> &Camera {
     &self.camera
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const REDUCTION: [f32; 12] = [0.9, 0.1, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0];
+
+  fn camera_from_toml(content: &str) -> Camera {
+    let table: toml::value::Table = toml::from_str(content).expect("valid TOML");
+    let mut camera = Camera::new();
+    camera.update_from_toml(&table);
+    camera
+  }
+
+  #[test]
+  fn reduction_matrix_from_toml() {
+    let camera = camera_from_toml(
+      "[reduction_matrix]\nD65 = [0.9, 0.1, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0]\nA = [0.9, 0.1, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0]\n",
+    );
+    assert_eq!(camera.reduction_matrix.len(), 2);
+    assert_eq!(camera.reduction_matrix.get(&Illuminant::D65), Some(&REDUCTION.to_vec()));
+    assert_eq!(camera.reduction_matrix.get(&Illuminant::A), Some(&REDUCTION.to_vec()));
+  }
+
+  #[test]
+  #[should_panic(expected = "must have 3 rows and more than 3 columns")]
+  fn reduction_matrix_needs_more_than_three_columns() {
+    camera_from_toml("[reduction_matrix]\nD65 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]\n");
   }
 }

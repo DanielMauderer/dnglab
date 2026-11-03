@@ -6,12 +6,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-  RawImage, RawImageData, RawlerError, Result,
-  imgop::{Dim2, Point, Rect, crop},
+  RawlerError, Result,
+  imgop::{Point, Rect},
+  pixarray::ImageViewMut,
 };
 
 use super::{
-  OpcodeStage,
+  OpcodeData, OpcodeImage, OpcodeStage,
   helpers::{ParamReader, put_u32, stage_bounds},
 };
 
@@ -58,8 +59,8 @@ impl TrimBounds {
     self.top >= self.bottom || self.left >= self.right
   }
 
-  pub fn apply(&self, rawimage: &mut RawImage, stage: OpcodeStage) -> Result<()> {
-    let bounds = stage_bounds(rawimage, stage);
+  pub fn apply(&self, image: &mut OpcodeImage<'_>, stage: OpcodeStage) -> Result<()> {
+    let bounds = stage_bounds(image, stage);
     if self.is_empty() || self.bottom as usize > bounds.d.h || self.right as usize > bounds.d.w {
       return Err(RawlerError::DecoderFailed(format!(
         "DNG opcode TrimBounds in {}: rectangle (t={}, l={}, b={}, r={}) is empty or exceeds image of {}x{}",
@@ -71,12 +72,12 @@ impl TrimBounds {
       Point::new(self.right as usize, self.bottom as usize),
     );
     match stage {
-      OpcodeStage::List1 => Self::trim_raw_image(rawimage, rect)?,
+      OpcodeStage::List1 => Self::trim_raw_image(image, rect)?,
       OpcodeStage::List2 | OpcodeStage::List3 => {
         let area = Rect::new(Point::new(bounds.p.x + rect.p.x, bounds.p.y + rect.p.y), rect.d);
-        rawimage.active_area = Some(area);
+        image.active_area = Some(area);
         // The stage 3 image now starts at the top-left corner of the rectangle
-        rawimage.crop_area = rawimage
+        image.crop_area = image
           .crop_area
           .and_then(|crop_area| Rect::new(Point::new(crop_area.p.x + rect.p.x, crop_area.p.y + rect.p.y), crop_area.d).intersect(&area));
       }
@@ -86,28 +87,27 @@ impl TrimBounds {
 
   /// Crop the stored raw image (OpcodeList1). ActiveArea and DefaultCrop keep
   /// their coordinates, which now apply to the trimmed image.
-  fn trim_raw_image(rawimage: &mut RawImage, rect: Rect) -> Result<()> {
-    let image = Rect::new(Point::zero(), rect.d);
-    if let Some(active_area) = rawimage.active_area
-      && active_area.intersect(&image) != Some(active_area)
+  fn trim_raw_image(image: &mut OpcodeImage<'_>, rect: Rect) -> Result<()> {
+    let trimmed = Rect::new(Point::zero(), rect.d);
+    if let Some(active_area) = image.active_area
+      && active_area.intersect(&trimmed) != Some(active_area)
     {
       return Err(RawlerError::DecoderFailed(format!(
         "DNG opcode TrimBounds in OpcodeList1: ActiveArea {:?} exceeds trimmed image of {}x{}",
         active_area, rect.d.w, rect.d.h
       )));
     }
-    let cpp = rawimage.cpp;
-    let dim = Dim2::new(rawimage.width * cpp, rawimage.height);
-    let area = Rect::new(Point::new(rect.p.x * cpp, rect.p.y), Dim2::new(rect.d.w * cpp, rect.d.h));
-    match &mut rawimage.data {
-      RawImageData::Integer(samples) => *samples = crop(samples, dim, area),
-      RawImageData::Float(samples) => *samples = crop(samples, dim, area),
-    }
-    rawimage.width = rect.d.w;
-    rawimage.height = rect.d.h;
-    rawimage.crop_area = rawimage.crop_area.and_then(|crop_area| crop_area.intersect(&image));
+    // The trimmed image is moved to the start of the image data
+    let data = std::mem::replace(&mut image.data, OpcodeData::Float(ImageViewMut::new(&mut [], 0, 0, 1)));
+    image.data = data.crop_in_place(rect)?;
+    image.crop_area = image.crop_area.and_then(|crop_area| crop_area.intersect(&trimmed));
+    // Trims of an already trimmed image are relative to it
+    image.raw_trim = Some(match image.raw_trim {
+      Some(previous) => Rect::new(Point::new(previous.p.x + rect.p.x, previous.p.y + rect.p.y), rect.d),
+      None => rect,
+    });
     // Masked areas are relative to the stored raw image
-    rawimage.blackareas = rawimage.blackareas.iter().filter_map(|masked| masked.rebase(&rect)).collect();
+    image.black_areas = image.black_areas.iter().filter_map(|masked| masked.rebase(&rect)).collect();
     Ok(())
   }
 }
@@ -116,6 +116,8 @@ impl TrimBounds {
 mod tests {
   use super::*;
   use crate::dng::opcodes::{Opcode, OpcodeList, testutil::*};
+  use crate::mask::{MaskImage, SemanticMask};
+  use crate::{RawImageData, imgop::Dim2};
 
   fn trim_bounds(top: u32, left: u32, bottom: u32, right: u32) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -202,6 +204,48 @@ mod tests {
     let mut image = float_image(4, 4, 1, 0.25);
     assert!(list.apply(&mut image, OpcodeStage::List1).is_err());
     assert!(list.apply(&mut image, OpcodeStage::List2).is_err());
+    Ok(())
+  }
+
+  /// Mask with the sample index as value
+  fn index_mask(width: usize, height: usize) -> MaskImage {
+    MaskImage::new(width, height, 16, RawImageData::Integer((0..(width * height) as u16).collect()))
+  }
+
+  fn semantic_mask() -> SemanticMask {
+    SemanticMask {
+      name: "sky".into(),
+      instance_id: None,
+      sub_area: None,
+      image: index_mask(2, 2),
+    }
+  }
+
+  #[test]
+  fn trim_bounds_crops_and_drops_masks() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // OpcodeList1 crops the transparency mask with the image data, twice
+    let list = OpcodeList::parse(&opcode_list(&[
+      opcode(6, V1_3, 0, &trim_bounds(1, 2, 4, 6)),
+      opcode(6, V1_3, 0, &trim_bounds(1, 1, 3, 3)),
+    ]))?;
+    let mut image = float_image(6, 4, 1, 0.0);
+    image.transparency_mask = Some(index_mask(6, 4));
+    image.semantic_masks = vec![semantic_mask()];
+    list.apply(&mut image, OpcodeStage::List1)?;
+    assert_eq!((image.width, image.height), (2, 2));
+    let mask = image.transparency_mask.as_ref().ok_or("mask is dropped")?;
+    assert_eq!(mask.dim(), Dim2::new(2, 2));
+    assert!(matches!(&mask.data, RawImageData::Integer(samples) if samples == &[15, 16, 21, 22]));
+    // The field of view of the ActiveArea changes
+    assert!(image.semantic_masks.is_empty());
+
+    // OpcodeList3 shrinks the ActiveArea, the image data and the transparency mask keep their size
+    let mut image = float_image(4, 4, 3, 0.25);
+    image.transparency_mask = Some(index_mask(4, 4));
+    image.semantic_masks = vec![semantic_mask()];
+    single_trim_bounds(1, 1, 3, 3)?.apply(&mut image, OpcodeStage::List3)?;
+    assert_eq!(image.transparency_mask, Some(index_mask(4, 4)));
+    assert!(image.semantic_masks.is_empty());
     Ok(())
   }
 }

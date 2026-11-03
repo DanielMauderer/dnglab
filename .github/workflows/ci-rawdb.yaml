@@ -41,6 +41,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{matrix.rust}}
-      - run: cargo test --release --features rawdb
+      - run: cargo test --release --features rawdb-tests
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      # Run every example of the workspace (see AGENTS.md)
+      - run: cargo run -p rawler --release --example develop -- "$RUNNER_TEMP/develop.jpg"
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example exif
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example makernote
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example linearize -- "$RUNNER_TEMP/linearize.tif"
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example dng_opcodes -- "$RUNNER_TEMP/dng_opcodes.jpg"
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example simple_render -- "$RUNNER_TEMP/simple_render.jpg"
+        env:
+          RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}
+      - run: cargo run -p rawler --release --example full_render -- "$RUNNER_TEMP/full_render.jpg"
         env:
           RAWDB_API_KEY: ${{ secrets.RAWDB_API_KEY }}

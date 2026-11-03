@@ -11,6 +11,7 @@ use rayon::slice::ParallelSliceMut;
 use serde::Deserialize;
 use serde::Serialize;
 use std::convert::TryFrom;
+use std::rc::Rc;
 
 use crate::RawImage;
 use crate::RawLoader;
@@ -46,6 +47,7 @@ use super::FormatHint;
 use super::RawDecodeParams;
 use super::RawMetadata;
 use super::Result;
+use super::WellKnownIFD;
 use super::WhiteLevel;
 
 mod colordata;
@@ -93,9 +95,7 @@ impl<'a> Decoder for Cr2Decoder<'a> {
 
     let camera = self.camera.supported()?;
     let (raw, offset) = {
-      if let Some(raw) = self.tiff.find_first_ifd(TiffCommonTag::Cr2Id) {
-        (raw, fetch_tiff_tag!(raw, TiffCommonTag::StripOffsets).force_usize(0))
-      } else if let Some(raw) = self.tiff.find_first_ifd(TiffCommonTag::CFAPattern) {
+      if let Some(raw) = self.raw_ifd() {
         (raw, fetch_tiff_tag!(raw, TiffCommonTag::StripOffsets).force_usize(0))
       } else if let Some(off) = self.makernote.as_ref().and_then(|md| md.get_entry(TiffCommonTag::Cr2OldOffset)) {
         // Old Canon TIF files contains the offset in makernote tags
@@ -108,8 +108,9 @@ impl<'a> Decoder for Cr2Decoder<'a> {
     // We don't have an exact length, so read until end.
     let src = file.subview_until_eof(offset as u64)?;
 
-    let (cpp, image) = {
+    let (cpp, image, precision) = {
       let decompressor = LjpegDecompressor::new(src)?;
+      let precision = decompressor.precision();
       let ljpegwidth = decompressor.width();
       let mut width = ljpegwidth;
       let mut height = decompressor.height();
@@ -163,12 +164,12 @@ impl<'a> Decoder for Cr2Decoder<'a> {
       if let Some(canoncol) = raw.get_entry(TiffCommonTag::Cr2StripeWidths) {
         debug!("Found Cr2StripeWidths tag: {:?}", canoncol.value);
         if canoncol.value.force_usize(0) == 0 {
-          if cpp == 3 {
-            self.convert_to_rgb(file, camera, &decompressor, width, height, ljpegout.pixels_mut(), dummy)?;
+          if cpp == 3 && !dummy {
+            self.convert_to_rgb(file, camera, &decompressor, width, height, ljpegout.pixels_mut())?;
             //width /= 3;
           }
           ljpegout.update_dimension(Dim2::new(width, height));
-          (cpp, ljpegout)
+          (cpp, ljpegout, precision)
           /*
           if camera.find_hint("double_line") {
             (width, height, cpp, PixU16::new_with(ljpegout.into_inner(), width, height))
@@ -237,16 +238,16 @@ impl<'a> Decoder for Cr2Decoder<'a> {
               }
             }
           }
-          if cpp == 3 {
-            self.convert_to_rgb(file, camera, &decompressor, width, height, out.pixels_mut(), dummy)?;
+          if cpp == 3 && !dummy {
+            self.convert_to_rgb(file, camera, &decompressor, width, height, out.pixels_mut())?;
             //width /= 3;
           }
-          (cpp, out)
+          (cpp, out, precision)
           //(width, height, cpp, out)
         }
       } else {
         ljpegout.update_dimension(Dim2::new(width, height));
-        (cpp, ljpegout)
+        (cpp, ljpegout, precision)
         // (width, height, cpp, PixU16::new_with(ljpegout.into_inner(), width, height))
       }
     };
@@ -255,8 +256,8 @@ impl<'a> Decoder for Cr2Decoder<'a> {
     debug!("CR2 WB: {:?}", wb);
     //assert_eq!(image.width, width * cpp);
 
-    let blacklevel = self.get_blacklevel(camera, cpp)?;
-    let whitelevel = self.get_whitelevel(cpp)?;
+    let blacklevel = self.get_blacklevel(camera, cpp, precision)?;
+    let whitelevel = self.get_whitelevel(cpp, precision)?;
 
     let photometric = match cpp {
       1 => RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(camera)),
@@ -264,6 +265,13 @@ impl<'a> Decoder for Cr2Decoder<'a> {
       _ => todo!(),
     };
 
+    let mut camera = camera.clone();
+    if cpp == 3 {
+      // sRAW/mRAW data is smaller than the sensor and its black level is already
+      // subtracted, the masked areas of the camera don't apply to it.
+      camera.blackareah = None;
+      camera.blackareav = None;
+    }
     let mut img = RawImage::new(camera.clone(), image, cpp, wb, photometric, blacklevel, whitelevel, dummy);
 
     if let Some(file_crop) = self.get_sensor_area()? {
@@ -329,6 +337,22 @@ impl<'a> Decoder for Cr2Decoder<'a> {
         .map_err(|err| RawlerError::DecoderFailed(format!("Failed to read JPEG image: {:?}", err)))?;
       Ok(Some(img))
     }
+  }
+
+  fn ifd(&self, wk_ifd: WellKnownIFD) -> Result<Option<Rc<IFD>>> {
+    Ok(match wk_ifd {
+      WellKnownIFD::Root => Some(Rc::new(self.tiff.root_ifd().clone())),
+      WellKnownIFD::Raw => self.raw_ifd().cloned().map(Rc::new),
+      WellKnownIFD::Exif => Some(Rc::new(self.exif.clone())),
+      WellKnownIFD::ExifGps => self
+        .tiff
+        .root_ifd()
+        .get_sub_ifd_all(ExifTag::GPSInfo)
+        .and_then(|list| list.get(0))
+        .cloned()
+        .map(Rc::new),
+      _ => None,
+    })
   }
 
   fn format_hint(&self) -> FormatHint {
@@ -398,6 +422,15 @@ impl<'a> Cr2Decoder<'a> {
       camera,
       model_id,
     })
+  }
+
+  /// Get the IFD containing the raw image data. Old Canon TIF files
+  /// have no such IFD, the offset is stored in the makernotes instead.
+  fn raw_ifd(&self) -> Option<&IFD> {
+    self
+      .tiff
+      .find_first_ifd(TiffCommonTag::Cr2Id)
+      .or_else(|| self.tiff.find_first_ifd(TiffCommonTag::CFAPattern))
   }
 
   /// Search for EXIF IFD, if not found, fallback to root IFD.
@@ -516,7 +549,7 @@ impl<'a> Cr2Decoder<'a> {
       match self
         .makernote
         .as_ref()
-        .and_then(|mn| mn.get_entry(Cr2MakernoteTag::FirmareVer).and_then(|v| v.as_string()))
+        .and_then(|mn| mn.get_entry(Cr2MakernoteTag::FirmwareVer).and_then(|v| v.as_string()))
       {
         Some(fw) => {
           let str: String = fw.chars().filter(|c| c.is_ascii_digit() || c == &'.').collect();
@@ -596,28 +629,28 @@ impl<'a> Cr2Decoder<'a> {
     }
   }
 
-  /// Get the black level from COLORDATA tag
+  /// Get the black level from COLORDATA tag for raw data with `precision` bits
   /// The offsets are different, so we take the offset from camera params.
-  fn get_blacklevel(&self, cam: &Camera, cpp: usize) -> Result<Option<BlackLevel>> {
+  fn get_blacklevel(&self, cam: &Camera, cpp: usize, precision: usize) -> Result<Option<BlackLevel>> {
     // sRAW/mRAW: the camera subtracts the black level before YCbCr encoding,
     // so the RGB output has no black offset (same as dcraw/LibRaw).
     if cpp == 3 {
       return Ok(Some(BlackLevel::zero(1, 1, cpp)));
     }
     if let Some(colordata) = self.makernote.as_ref().and_then(|mn| mn.get_entry(Cr2MakernoteTag::ColorData)) {
-      if let Some(blacklevel) = colordata::parse_colordata(colordata)?.blacklevel {
+      if let Some(blacklevel) = colordata::parse_colordata(colordata)?.blacklevel_for(precision) {
         return Ok(Some(BlackLevel::new(&blacklevel, cam.cfa.width, cam.cfa.height, cpp)));
       }
     }
     Ok(None)
   }
 
-  /// Get the white level from COLORDATA tag
+  /// Get the white level from COLORDATA tag for raw data with `precision` bits
   /// The offsets are different, so we take the offset from camera params.
-  fn get_whitelevel(&self, cpp: usize) -> Result<Option<WhiteLevel>> {
+  fn get_whitelevel(&self, cpp: usize, precision: usize) -> Result<Option<WhiteLevel>> {
     if let Some(colordata) = self.makernote.as_ref().and_then(|mn| mn.get_entry(Cr2MakernoteTag::ColorData)) {
-      if let Some(whitelevel) = colordata::parse_colordata(colordata)?.specular_whitelevel {
-        return Ok(Some(WhiteLevel(vec![whitelevel as u32; cpp])));
+      if let Some(whitelevel) = colordata::parse_colordata(colordata)?.specular_whitelevel_for(precision) {
+        return Ok(Some(WhiteLevel(vec![whitelevel; cpp])));
       }
     }
     Ok(None)
@@ -713,22 +746,10 @@ impl<'a> Cr2Decoder<'a> {
   }
 
   /// Convert YCbCr (YUV) data to linear RGB
-  fn convert_to_rgb(
-    &self,
-    rawfile: &RawSource,
-    cam: &Camera,
-    ljpeg: &LjpegDecompressor,
-    width: usize,
-    height: usize,
-    image: &mut [u16],
-    dummy: bool,
-  ) -> Result<()> {
+  fn convert_to_rgb(&self, rawfile: &RawSource, cam: &Camera, ljpeg: &LjpegDecompressor, width: usize, height: usize, image: &mut [u16]) -> Result<()> {
     debug!("YUV2RGB: Regular WB: {:?}", self.get_wb(rawfile, cam));
     debug!("YUV2RGB: SRAW WB: {:?}", self.get_sraw_wb(rawfile, cam));
     debug!("Model ID: 0x{:X}", self.model_id.unwrap_or(0));
-    if dummy {
-      return Ok(());
-    }
 
     let do_interpolate = std::env::var("RAWLER_CR2_YUV_INTERPOLATE")
       .ok()
@@ -849,7 +870,7 @@ pub enum Cr2MakernoteTag {
   ShotInfo = 0x0004,
   Panorama = 0x0005,
   ImageType = 0x0006,
-  FirmareVer = 0x0007,
+  FirmwareVer = 0x0007,
   FileNumber = 0x0008,
   OwnerName = 0x0009,
   UnknownD30 = 0x000a,
