@@ -203,6 +203,9 @@ impl<'a> Decoder for Cr3Decoder<'a> {
     exif.extend_from_ifd(self.cmt1.root_ifd())?;
     exif.extend_from_ifd(self.cmt2.root_ifd())?;
     exif.extend_from_gps_ifd(self.cmt4.root_ifd())?;
+    if let Some(orientation) = self.orientation() {
+      exif.orientation = Some(orientation.to_u16());
+    }
 
     if exif.gps.is_none() {
       exif.gps = Some(ExifGPS::default());
@@ -341,7 +344,7 @@ impl<'a> Decoder for Cr3Decoder<'a> {
     let whitelevel = WhiteLevel(vec![whitelevel as u32]);
     let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(camera));
     let mut img = RawImage::new(camera.clone(), image, cpp, wb, photometric, blacklevel, Some(whitelevel), dummy);
-    img.orientation = Orientation::from_tiff(self.cmt1.root_ifd());
+    img.orientation = self.orientation();
     img.baseline_exposure = self
       .cmt3
       .get_entry(Cr3MakernoteTag::LightningOpt)
@@ -523,6 +526,20 @@ impl<'a> Decoder for Cr3Decoder<'a> {
 }
 
 impl<'a> Cr3Decoder<'a> {
+  /// Orientation from IFD0, or from AutoRotate of the ShotInfo makernote if IFD0
+  /// is missing or normal. Cameras like the EOS R7 always write normal to IFD0.
+  fn orientation(&self) -> Option<Orientation> {
+    let ifd0 = Orientation::from_tiff(self.cmt1.root_ifd());
+    if ifd0.is_some_and(|orientation| orientation != Orientation::Normal) {
+      return ifd0;
+    }
+    self
+      .cmt3
+      .get_entry(Cr3MakernoteTag::ShotInfo)
+      .and_then(|entry| auto_rotate_orientation(&entry.value))
+      .or(ifd0)
+  }
+
   fn read_lens_id(&self) -> Result<LensId> {
     // The lens ID is at index 22 of CameraSettings and 61 of FileInfo, 0 if missing
     let value = |tag: Cr3MakernoteTag, index: usize| match self.cmt3.get_entry(tag) {
@@ -849,6 +866,20 @@ pub(crate) fn highlight_tone_priority_exposure(lighting_opt: &Value) -> Option<S
   }
 }
 
+/// Orientation for the AutoRotate value at index 27 of the ShotInfo makernote
+///
+/// The value is 0 to 3 for a clockwise rotation of 0, 90, 180 or 270 degrees,
+/// and -1 if the image was rotated by Canon software.
+fn auto_rotate_orientation(shot_info: &Value) -> Option<Orientation> {
+  match shot_info.get_u16(27) {
+    Ok(Some(0)) => Some(Orientation::Normal),
+    Ok(Some(1)) => Some(Orientation::Rotate90),
+    Ok(Some(2)) => Some(Orientation::Rotate180),
+    Ok(Some(3)) => Some(Orientation::Rotate270),
+    _ => None,
+  }
+}
+
 /// BaselineExposure for the Canon Log version at index 11 of the LogInfo makernote
 ///
 /// With Canon Log the raw data is darker, while EXIF reports the same ISO. Canon Log is
@@ -1030,6 +1061,28 @@ mod tests {
   fn highlight_tone_priority_ignores_invalid_values() {
     assert_eq!(highlight_tone_priority_exposure(&Value::Long(vec![64, 0, 3])), None);
     assert_eq!(highlight_tone_priority_exposure(&Value::Undefined(vec![1; 16])), None);
+  }
+
+  #[test]
+  fn auto_rotate_maps_to_orientation() {
+    let shot_info = |auto_rotate| {
+      let mut v = vec![0u16; 34];
+      v[27] = auto_rotate;
+      Value::Short(v)
+    };
+    assert_eq!(auto_rotate_orientation(&shot_info(0)).map(|o| o.to_u16()), Some(1));
+    assert_eq!(auto_rotate_orientation(&shot_info(1)).map(|o| o.to_u16()), Some(6));
+    assert_eq!(auto_rotate_orientation(&shot_info(2)).map(|o| o.to_u16()), Some(3));
+    assert_eq!(auto_rotate_orientation(&shot_info(3)).map(|o| o.to_u16()), Some(8));
+  }
+
+  #[test]
+  fn auto_rotate_ignores_invalid_values() {
+    // -1 if rotated by Canon software
+    let mut v = vec![0u16; 34];
+    v[27] = 0xffff;
+    assert_eq!(auto_rotate_orientation(&Value::Short(v)), None);
+    assert_eq!(auto_rotate_orientation(&Value::Short(vec![0u16; 27])), None);
   }
 
   #[test]
